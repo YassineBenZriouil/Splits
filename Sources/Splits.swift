@@ -278,8 +278,14 @@ final class Splitter: ObservableObject {
     private var lastSeen: Set<String> = []
     private var pendingCheck: DispatchWorkItem?
     private var watchers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var signalSources: [DispatchSourceSignal] = []
+    /// Set at launch when the previous run died while split.
+    private var needsRecovery = false
+    /// Seconds between saves of the window positions while split (crash recovery).
+    private var sessionTick = 0
 
     init() {
+        migrateLegacyKeys()
         // Permanent watchers (separate from the split-time screenObserver): plug, unplug, wake.
         let screens = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -289,7 +295,26 @@ final class Splitter: ObservableObject {
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.scheduleCheck() }
         }
-        watchers = [(NotificationCenter.default, screens), (NSWorkspace.shared.notificationCenter, wake)]
+        // Quit by the system (logout, restart, `kill`): join at once so no window is left on a part.
+        let terminate = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.active == true { self?.stop() } }
+        }
+        watchers = [(NotificationCenter.default, screens), (NSWorkspace.shared.notificationCenter, wake),
+                    (NotificationCenter.default, terminate)]
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)   // handled below, on the main queue
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { if self?.active == true { self?.stop() } }
+                exit(0)
+            }
+            src.resume()
+            signalSources.append(src)
+        }
+        // The last run ended while split (crash, force quit): its windows are put back on the
+        // physical monitors before anything else happens (see checkDisplays).
+        needsRecovery = SplitSession.wasActive
         // First check at launch: lastSeen is empty, so every connected selected monitor counts as new.
         scheduleCheck(after: 2)
     }
@@ -304,8 +329,13 @@ final class Splitter: ObservableObject {
         run {
             self.windowSweeper?.invalidate()   // it would move the windows straight back
             self.windowSweeper = nil
-            await WindowMover.moveAsync(self.halves.map { ($0.virtualBounds, $0.physical) })
+            await WindowMover.moveAsync(self.halves.map { ($0.virtualBounds, $0.physical) }, joining: true)
+            let full = WindowMover.takeFullScreenToRestore()
             self.stop(moveWindows: false)
+            if !full.isEmpty {
+                try await Task.sleep(for: .milliseconds(1500))   // let the parts disappear first
+                WindowMover.enterFullScreen(full)
+            }
             done?()
         }
     }
@@ -343,7 +373,8 @@ final class Splitter: ObservableObject {
     /// Saves a monitor's layout. If that monitor is split right now, it is re-split with the new
     /// layout (its windows go back to the monitor, then into the new parts by position).
     func setLayout(_ layout: MonitorLayout, for key: String) {
-        let new = layout.normalized()
+        let size = externals.first { $0.key == key }?.size
+        let new = size.map { layout.normalized(on: $0) } ?? layout.normalized()
         let old = self.layout(for: key)
         LayoutStore.save(new, for: key)
         layoutVersion += 1
@@ -387,6 +418,12 @@ final class Splitter: ObservableObject {
             dropDisconnected(gone)
             scheduleCheck()   // plugged-in monitors are handled on the next pass
             return
+        }
+
+        if needsRecovery && !active && Permissions.accessibility {
+            needsRecovery = false
+            WindowMover.recover(SplitSession.load())
+            SplitSession.clear()
         }
 
         let connected = Set(externals.map(\.key))
@@ -438,6 +475,7 @@ final class Splitter: ObservableObject {
         // Original position of the physical displays: macOS pushes them around when virtual ones appear
         originalOrigins = Dictionary(uniqueKeysWithValues: Self.physicalDisplays().map { ($0, CGDisplayBounds($0).origin) })
         active = true
+        SplitSession.markActive()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.halves.forEach { $0.placeWindow() } }
@@ -448,6 +486,8 @@ final class Splitter: ObservableObject {
             Task { @MainActor in
                 guard let self, !self.busy, !self.halves.isEmpty else { return }
                 WindowMover.move(self.halves.map { ($0.physical, $0.virtualBounds) })
+                self.sessionTick += 1
+                if self.sessionTick % 5 == 0 { self.saveSession() }
             }
         }
         let selectedNow = selected
@@ -508,7 +548,21 @@ final class Splitter: ObservableObject {
         let destinations = added.map(\.virtualBounds)
         WindowMover.apply(snaps, to: destinations)
         WindowMover.moveOwn(Array(zip(sources, destinations)))
+        saveSession()
         identify()
+        // Windows that were full screen before the split go back to full screen on their part.
+        let full = WindowMover.takeFullScreenToRestore()
+        if !full.isEmpty {
+            try await Task.sleep(for: .milliseconds(800))
+            WindowMover.enterFullScreen(full)
+        }
+    }
+
+    /// Crash recovery: where every window on a part would land on its physical monitor if Splits
+    /// joined now. Saved while split; read at the next launch if this run dies.
+    private func saveSession() {
+        guard active, !halves.isEmpty else { return }
+        SplitSession.save(WindowMover.sessionEntries(halves.map { ($0.virtualBounds, $0.physical) }))
     }
 
     /// "Splits 1", "Splits 2"…: the lowest number not in use.
@@ -526,7 +580,7 @@ final class Splitter: ObservableObject {
         guard !gone.isEmpty else { return }
         router?.stop()
         router = nil
-        await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) })   // windows: old parts -> physical display
+        await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) }, joining: true)   // windows: old parts -> physical display
         gone.forEach { $0.teardown() }
         halves.removeAll { $0.physicalID == id }
         try await Task.sleep(for: .milliseconds(1500))   // let the old virtual displays disappear
@@ -537,15 +591,23 @@ final class Splitter: ObservableObject {
     private func remove(_ id: CGDirectDisplayID) async throws {
         let gone = halves.filter { $0.physicalID == id }
         guard !gone.isEmpty else { return }
-        await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) })   // windows: parts -> physical display
+        await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) }, joining: true)   // windows: parts -> physical display
+        let full = WindowMover.takeFullScreenToRestore()
         gone.forEach { $0.teardown() }
         halves.removeAll { $0.physicalID == id }
-        if halves.isEmpty { stop(moveWindows: false); return }
+        if halves.isEmpty {
+            stop(moveWindows: false)
+            try await Task.sleep(for: .milliseconds(1500))
+            WindowMover.enterFullScreen(full)
+            return
+        }
         try await Task.sleep(for: .milliseconds(1500))
         restoreArrangement(originalOrigins)
         try await Task.sleep(for: .milliseconds(500))
         halves.forEach { $0.placeWindow() }
         try restartRouter()
+        WindowMover.enterFullScreen(full)
+        saveSession()
     }
 
     private func restartRouter() throws {
@@ -612,22 +674,59 @@ final class Splitter: ObservableObject {
         windowSweeper = nil
         router?.stop()
         router = nil
-        if moveWindows && !halves.isEmpty { WindowMover.move(halves.map { ($0.virtualBounds, $0.physical) }) }   // halves -> physical
+        if moveWindows && !halves.isEmpty { WindowMover.move(halves.map { ($0.virtualBounds, $0.physical) }, joining: true) }   // halves -> physical
         if let o = screenObserver { NotificationCenter.default.removeObserver(o) }
         screenObserver = nil
         halves.forEach { $0.teardown() }
         halves.removeAll()   // releasing the CGVirtualDisplay removes the virtual display
         WindowMover.reset()
+        SplitSession.clear()   // joined cleanly: nothing to recover at the next launch
         active = false
         status = L("Joined", "Juntas")
     }
 
-    /// Stable identity of a monitor across replugs and launches.
+    /// Serial numbers some monitors report instead of a real one: two of the same model would share them.
+    nonisolated static let placeholderSerials: Set<UInt32> = [0, 0x0101_0101, 0xFFFF_FFFF]
+
+    /// Stable identity of a monitor across replugs and launches: vendor-model-serial, plus the
+    /// display's unit number when the serial is a placeholder (so identical monitors stay apart).
     nonisolated static func displayKey(_ id: CGDirectDisplayID) -> String {
+        let base = legacyKey(id)
+        return placeholderSerials.contains(CGDisplaySerialNumber(id)) ? "\(base)-u\(CGDisplayUnitNumber(id))" : base
+    }
+
+    /// The key format before unit numbers were added (vendor-model-serial), for migrating settings.
+    nonisolated static func legacyKey(_ id: CGDirectDisplayID) -> String {
         "\(CGDisplayVendorNumber(id))-\(CGDisplayModelNumber(id))-\(CGDisplaySerialNumber(id))"
     }
 
+    /// Keeps settings when a monitor's key changes: saved under the old key format
+    /// (vendor-model-serial), or under another unit number (same monitor on another port). Only when
+    /// exactly one connected monitor and exactly one saved key match, so identical monitors are never
+    /// mixed up, and only when nothing is saved under the current key yet.
+    private func migrateLegacyKeys() {
+        let ids = Self.physicalDisplays().filter { CGDisplayIsBuiltin($0) == 0 }
+        let connectedKeys = Set(ids.map(Self.displayKey))
+        let byLegacy = Dictionary(grouping: ids, by: Self.legacyKey)
+        let saved = selectedKeys.union(LayoutStore.keys)
+        var changed = false
+        for (legacy, matches) in byLegacy where matches.count == 1 {
+            let key = Self.displayKey(matches[0])
+            guard key != legacy, !selectedKeys.contains(key), LayoutStore.load(key) == nil else { continue }
+            let candidates = saved.filter { ($0 == legacy || $0.hasPrefix(legacy + "-u")) && !connectedKeys.contains($0) }
+            guard candidates.count == 1, let old = candidates.first else { continue }
+            LayoutStore.rename(old, to: key)
+            if selectedKeys.contains(old) {
+                selectedKeys.remove(old)
+                selectedKeys.insert(key)
+                changed = true
+            }
+        }
+        if changed { UserDefaults.standard.set(Array(selectedKeys), forKey: Self.selectedDefaultsKey) }
+    }
+
     private func refreshExternals() {
+        migrateLegacyKeys()
         let next = Self.connectedExternals(split: Set(halves.map(\.physicalID)))
         if next != externals { externals = next }
     }
@@ -847,6 +946,16 @@ enum WindowGeometry {
         return CGRect(origin: o, size: size).integral
     }
 
+    /// `rect` with its size changed to `size` (clamped to `within`), its origin kept where possible
+    /// and moved just enough to stay inside `within`.
+    static func grow(_ rect: CGRect, to size: CGSize, within: CGRect) -> CGRect {
+        let w = within.isNull || within.isEmpty ? CGRect(origin: rect.origin, size: size) : within
+        let s = CGSize(width: min(size.width, w.width), height: min(size.height, w.height))
+        let x = max(w.minX, min(rect.minX, w.maxX - s.width))
+        let y = max(w.minY, min(rect.minY, w.maxY - s.height))
+        return CGRect(origin: CGPoint(x: x, y: y), size: s).integral
+    }
+
     /// Frames equal within a couple of points (apps round, macOS nudges).
     static func close(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 4) -> Bool {
         abs(a.minX - b.minX) <= tolerance && abs(a.minY - b.minY) <= tolerance &&
@@ -860,6 +969,46 @@ enum WindowGeometry {
 /// Only windows on each display's current Space are reachable through Accessibility: windows
 /// parked on other Spaces of a covered monitor stay there until that Space is shown.
 @MainActor
+/// Crash recovery: while split, Splits saves where every window would go on a join. If Splits dies
+/// while split, the next launch finds `wasActive` and puts the windows back.
+enum SplitSession {
+    struct Entry: Codable {
+        let pid: pid_t
+        let title: String
+        let x, y, width, height: Double
+
+        init(pid: pid_t, title: String, frame: CGRect) {
+            self.pid = pid
+            self.title = title
+            x = frame.minX; y = frame.minY; width = frame.width; height = frame.height
+        }
+
+        var frame: CGRect { CGRect(x: x, y: y, width: width, height: height) }
+    }
+
+    private static let activeKey = "splitSession.active"
+    private static let windowsKey = "splitSession.windows"
+
+    static var wasActive: Bool { UserDefaults.standard.bool(forKey: activeKey) }
+
+    static func markActive() { UserDefaults.standard.set(true, forKey: activeKey) }
+
+    static func save(_ entries: [Entry]) {
+        UserDefaults.standard.set(true, forKey: activeKey)
+        UserDefaults.standard.set(try? JSONEncoder().encode(entries), forKey: windowsKey)
+    }
+
+    static func load() -> [Entry] {
+        guard let data = UserDefaults.standard.data(forKey: windowsKey) else { return [] }
+        return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: activeKey)
+        UserDefaults.standard.removeObject(forKey: windowsKey)
+    }
+}
+
 enum WindowMover {
     /// A window seen on a source region, with where it was and whether it should fill its target.
     struct Snapshot {
@@ -879,22 +1028,48 @@ enum WindowMover {
     /// When Splits last asked a window to leave full screen (so the sweeper does not repeat it).
     private static var exitRequested: [Int: Date] = [:]
 
-    static func reset() { failures.removeAll(); pendingFill.removeAll(); exitRequested.removeAll() }
+    /// Windows Splits took out of full screen in a split or join (not the sweeper or ⌃⌥⌘J): they go
+    /// back to full screen once placed.
+    private static var wasFullScreen: [Int: AXUIElement] = [:]
+    /// The ones of `wasFullScreen` that have been placed in their destination.
+    private static var placedFullScreen: [Int: AXUIElement] = [:]
+    /// Size of windows before Splits shrank them to fit a part: joining gives it back.
+    private static var shrunk: [Int: CGSize] = [:]
+
+    static func reset() {
+        failures.removeAll(); pendingFill.removeAll(); exitRequested.removeAll()
+        wasFullScreen.removeAll(); placedFullScreen.removeAll(); shrunk.removeAll()
+    }
+
+    /// Full-screen windows that are now placed, to put back into full screen (clears the list).
+    static func takeFullScreenToRestore() -> [AXUIElement] {
+        let list = Array(placedFullScreen.values)
+        for id in placedFullScreen.keys { wasFullScreen[id] = nil }
+        placedFullScreen.removeAll()
+        return list
+    }
+
+    /// Puts windows back into full screen (on the display they are on now).
+    static func enterFullScreen(_ list: [AXUIElement]) {
+        for w in list { AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanTrue) }
+    }
 
     // MARK: Flows
 
     /// Split or join: takes full-screen windows on the sources out of full screen (waiting for the
     /// animation), then moves every window from `pairs[i].from` to `pairs[i].to`.
-    static func moveAsync(_ pairs: [(from: CGRect, to: CGRect)]) async {
+    /// `joining`: the destinations are the physical monitor, so windows shrunk on the split get
+    /// their size back.
+    static func moveAsync(_ pairs: [(from: CGRect, to: CGRect)], joining: Bool = false) async {
         guard !pairs.isEmpty else { return }
         await leaveFullScreen(on: pairs.map(\.from))
-        apply(snapshot(pairs.map(\.from)), to: pairs.map(\.to))
+        apply(snapshot(pairs.map(\.from)), to: pairs.map(\.to), joining: joining)
         moveOwn(pairs)
     }
 
     /// Best effort without waiting (emergency join, the 1 s sweeper): full-screen windows are asked
     /// to leave full screen and are moved by a later pass; the rest move now.
-    static func move(_ pairs: [(from: CGRect, to: CGRect)]) {
+    static func move(_ pairs: [(from: CGRect, to: CGRect)], joining: Bool = false) {
         guard !pairs.isEmpty else { return }
         let sources = pairs.map(\.from)
         let others = otherDisplays(than: sources)
@@ -906,7 +1081,7 @@ enum WindowMover {
             exitRequested[id] = Date()
             pendingFill.insert(id)
         }
-        apply(snapshot(sources), to: pairs.map(\.to))
+        apply(snapshot(sources), to: pairs.map(\.to), joining: joining)
         moveOwn(pairs)
     }
 
@@ -919,6 +1094,7 @@ enum WindowMover {
         for (w, _, _) in full {
             AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanFalse)
             pendingFill.insert(key(w))
+            wasFullScreen[key(w)] = w
         }
         var last: [CGRect?] = full.map { _ in nil }
         for _ in 0..<10 {
@@ -947,12 +1123,15 @@ enum WindowMover {
     }
 
     /// Places snapshotted windows on the matching destination regions.
-    static func apply(_ snaps: [Snapshot], to destinations: [CGRect]) {
+    static func apply(_ snaps: [Snapshot], to destinations: [CGRect], joining: Bool = false) {
         let visible = destinations.map(visibleFrame)
         for s in snaps where destinations.indices.contains(s.region) {
             let id = key(s.window)
             var t = WindowGeometry.target(for: s.frame, from: s.source, to: destinations[s.region],
                                           toVisible: visible[s.region], fill: s.fill)
+            if joining, !s.fill, let size = shrunk[id] {
+                t = WindowGeometry.grow(t, to: size, within: screenVisibleFrame(destinations[s.region]))
+            }
             if (failures[id] ?? 0) >= shrinkAfter {   // stubborn window: smaller, then try again
                 t.size = CGSize(width: (t.width * 0.8).rounded(), height: (t.height * 0.8).rounded())
             }
@@ -960,6 +1139,12 @@ enum WindowMover {
                 failures[id] = nil
                 pendingFill.remove(id)
                 exitRequested[id] = nil
+                if joining {
+                    shrunk[id] = nil
+                } else if !s.fill, shrunk[id] == nil, s.frame.width > t.width + 1 || s.frame.height > t.height + 1 {
+                    shrunk[id] = s.frame.size   // shrunk to fit the part: given back on join
+                }
+                if let w = wasFullScreen[id] { placedFullScreen[id] = w }
             } else {
                 failures[id, default: 0] += 1   // the sweeper retries
             }
@@ -1035,6 +1220,56 @@ enum WindowMover {
         guard let screen = NSScreen.screens.first(where: { cgRect($0.frame).contains(center) }) else { return rect }
         let v = cgRect(screen.visibleFrame).intersection(rect)
         return v.isNull || v.isEmpty ? rect : v
+    }
+
+    /// Visible area (no menu bar or Dock) of the whole screen holding the centre of `rect`.
+    static func screenVisibleFrame(_ rect: CGRect) -> CGRect {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        guard let screen = NSScreen.screens.first(where: { cgRect($0.frame).contains(center) }) else { return rect }
+        return cgRect(screen.visibleFrame)
+    }
+
+    // MARK: Crash recovery
+
+    /// Where each window on the parts would land on its physical monitor if Splits joined now.
+    static func sessionEntries(_ pairs: [(from: CGRect, to: CGRect)]) -> [SplitSession.Entry] {
+        let visible = pairs.map { visibleFrame($0.to) }
+        return snapshot(pairs.map(\.from)).compactMap { s in
+            var t = WindowGeometry.target(for: s.frame, from: s.source, to: pairs[s.region].to,
+                                          toVisible: visible[s.region], fill: s.fill)
+            if !s.fill, let size = shrunk[key(s.window)] {
+                t = WindowGeometry.grow(t, to: size, within: screenVisibleFrame(pairs[s.region].to))
+            }
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(s.window, &pid) == .success else { return nil }
+            return SplitSession.Entry(pid: pid, title: value(s.window, kAXTitleAttribute) as? String ?? "", frame: t)
+        }
+    }
+
+    /// After a crash: puts windows back where the saved session says, best effort. A window is
+    /// found by app and title; an app with a single saved window and a single window matches too.
+    static func recover(_ entries: [SplitSession.Entry]) {
+        guard !entries.isEmpty else { return }
+        let all = windows().filter { !$0.fullScreen }
+        var byPid: [pid_t: [(window: AXUIElement, frame: CGRect, title: String)]] = [:]
+        for (w, frame, _) in all {
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(w, &pid) == .success else { continue }
+            byPid[pid, default: []].append((w, frame, value(w, kAXTitleAttribute) as? String ?? ""))
+        }
+        let savedPerPid = Dictionary(grouping: entries, by: \.pid)
+        for e in entries {
+            // Only onto a display that exists now (the monitor may be unplugged)
+            let center = CGPoint(x: e.frame.midX, y: e.frame.midY)
+            guard NSScreen.screens.contains(where: { cgRect($0.frame).contains(center) }) else { continue }
+            let candidates = byPid[e.pid] ?? []
+            let match = candidates.first { $0.title == e.title }
+                ?? (candidates.count == 1 && savedPerPid[e.pid]?.count == 1 ? candidates.first : nil)
+            guard let m = match else { continue }
+            let vis = screenVisibleFrame(e.frame)
+            let t = WindowGeometry.grow(CGRect(origin: e.frame.origin, size: .zero), to: e.frame.size, within: vis)
+            _ = place(m.window, from: m.frame, to: t, region: vis)
+        }
     }
 
     private static func key(_ w: AXUIElement) -> Int { Int(bitPattern: CFHash(w)) }
