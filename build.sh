@@ -22,9 +22,18 @@ PLIST
 
 swiftc -O -parse-as-library -import-objc-header Sources/VirtualDisplay.h Sources/*.swift -o $APP/Contents/MacOS/Splits
 
-# Plain ad-hoc signature: macOS lists the app in Privacy & Security on its own when it asks for
-# permissions. (A rebuilt binary is a "new" app to macOS, so permissions must be granted again.)
-codesign -s - --force $APP
+# Signing: macOS ties the Screen Recording and Accessibility permissions to the app's designated
+# requirement. With a local identity named "Splits Local Signing" (a self-signed code-signing
+# certificate in your login keychain) that requirement is the same on every build, so the
+# permissions survive rebuilds. Without it, fall back to an ad-hoc signature: every rebuild is then a
+# "new" app to macOS and the permissions must be granted again.
+SIGN_ID="Splits Local Signing"
+if security find-identity -p codesigning 2>/dev/null | grep -q "\"$SIGN_ID\""; then
+  codesign -s "$SIGN_ID" --force -i com.ybz.splits $APP
+else
+  echo "Note: no \"$SIGN_ID\" identity found; signing ad-hoc (permissions reset on each rebuild)."
+  codesign -s - --force $APP
+fi
 echo "Built $APP"
 
 if [[ "$1" == "--install" ]]; then
