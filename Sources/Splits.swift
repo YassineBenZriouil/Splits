@@ -23,31 +23,32 @@ struct SplitsApp: App {
     var body: some Scene {
         MenuBarExtra {
             Text(split.status)
-            if let e = split.error { Text("⚠️ \(e)") }
+            if let e = split.error { Text(Voice.menuError(e)) }
             Divider()
-            Section(L("Screens to split", "Monitores a dividir")) {
+            Section(Voice.screensToSplit) {
                 ForEach(split.externals) { d in
                     Toggle(d.menuTitle, isOn: Binding(get: { split.selected.contains(d.id) },
                                                  set: { split.setSelected(d.id, $0) }))
                         .disabled(split.busy)
                 }
             }
-            Button(split.active ? L("Join screens (⌃⌥⌘J)", "Juntar monitores (⌃⌥⌘J)") : L("Split screens", "Dividir monitores")) { split.toggle() }
+            Button(split.active ? Voice.joinScreens : Voice.splitScreens) { split.toggle() }
                 .disabled(split.busy || (!split.active && split.selected.isEmpty))
-            Button(L("Identify screens", "Identificar monitores")) { split.identify() }
+            Button(Voice.identifyScreens) { split.identify() }
                 .disabled(!split.active)
             Divider()
-            Toggle(L("Split automatically", "Dividir automaticamente"),
+            Toggle(Voice.splitAutomatically,
                    isOn: Binding(get: { split.autoSplit }, set: { split.autoSplit = $0 }))
-            Toggle(L("Open at login", "Abrir ao iniciar sessão"),
+            Toggle(Voice.openAtLogin,
                    isOn: Binding(get: { split.openAtLogin }, set: { split.setOpenAtLogin($0) }))
-            Button(L("Settings…", "Ajustes…")) { SettingsWindow.show(splitter: split) }
+            Button(Voice.settings) { SettingsWindow.show(splitter: split) }
                 .keyboardShortcut(",")
-            Button(L("Permissions…", "Permissões…")) { Onboarding.show() }
+            Button(Voice.permissions) { Onboarding.show() }
             Divider()
-            Button(L("Quit", "Sair")) { split.quit() }
+            Button(Voice.quit) { split.quit() }
         } label: {
-            Image(systemName: split.active ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+            MenuBarIcon(state: split.busy ? .busy(sideBySide: split.iconSideBySide)
+                        : split.active ? .split(parts: split.partCount, sideBySide: split.iconSideBySide) : .joined)
         }
     }
 }
@@ -198,7 +199,7 @@ final class Half: NSObject, SCStreamOutput {
             if scDisplay != nil { break }
             try await Task.sleep(for: .milliseconds(200))
         }
-        guard let scDisplay else { throw SplitsError(L("Virtual display did not appear", "O monitor virtual nao apareceu")) }
+        guard let scDisplay else { throw SplitsError(Voice.virtualDisplayMissing) }
 
         let cfg = SCStreamConfiguration()
         cfg.width = Int(captureSize.width)
@@ -268,7 +269,14 @@ final class Splitter: ObservableObject {
     @Published var active = false
     @Published var busy = false
     @Published var error: String?
-    @Published var status = L("Joined", "Juntas")
+    @Published var status = Voice.joined
+    /// Parts of the first split monitor, for the menu bar icon.
+    var partCount: Int {
+        guard let first = halves.first else { return 0 }
+        return halves.filter { $0.physicalID == first.physicalID }.count
+    }
+    /// True when the first split monitor's parts sit side by side.
+    var iconSideBySide: Bool { halves.first.map { $0.fraction.width < 1 } ?? false }
     /// Connected external displays. Refreshed on every display change and every split/join.
     @Published private(set) var externals: [ExternalDisplay] = Splitter.connectedExternals(split: [])
     /// Displays to split, by stable key (IDs change when a monitor is replugged). Saved across launches;
@@ -419,8 +427,7 @@ final class Splitter: ObservableObject {
             self.error = error.localizedDescription
         }
         if on && SMAppService.mainApp.status == .requiresApproval {
-            error = L("Allow Splits in System Settings → General → Login Items",
-                      "Permita o Splits em Ajustes → Geral → Itens de Início")
+            error = Voice.loginItemNeedsApproval
         }
         openAtLogin = SMAppService.mainApp.status == .enabled
     }
@@ -527,11 +534,11 @@ final class Splitter: ObservableObject {
     /// Runs one change at a time, showing progress and undoing everything on failure.
     private func run(_ work: @escaping () async throws -> Void) {
         busy = true
-        status = L("Adjusting…", "Ajustando…")
+        status = Voice.adjusting
         Task {
             do { try await work() } catch { self.stop(); self.error = error.localizedDescription }
             busy = false
-            if active { status = L("Split: \(halves.count) screens", "Dividido: \(halves.count) monitores") }
+            if active { status = Voice.split(halves.count) }
         }
     }
 
@@ -649,7 +656,7 @@ final class Splitter: ObservableObject {
     private func restartRouter() throws {
         router?.stop()
         let r = MouseRouter(halves: halves, onPanic: { [weak self] in Task { @MainActor in self?.stop() } })
-        guard r.start() else { throw SplitsError(L("Could not take control of the mouse", "Nao consegui controlar o mouse")) }
+        guard r.start() else { throw SplitsError(Voice.mouseUnavailable) }
         router = r
     }
 
@@ -718,7 +725,7 @@ final class Splitter: ObservableObject {
         WindowMover.reset()
         SplitSession.clear()   // joined cleanly: nothing to recover at the next launch
         active = false
-        status = L("Joined", "Juntas")
+        status = Voice.joined
     }
 
     /// Serial numbers some monitors report instead of a real one: two of the same model would share them.
@@ -1426,27 +1433,25 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(L("Splits needs two permissions", "O Splits precisa de duas permissões")).font(.title2.bold())
-            row(L("Accessibility", "Acessibilidade"),
-                L("Routes the mouse between halves and moves windows.", "Guia o mouse entre as metades e move as janelas."),
+            Text(Voice.onboardingTitle).font(.title2.bold())
+            row(Voice.accessibility,
+                Voice.accessibilityDetail,
                 granted: accessibility, action: Permissions.requestAccessibility)
-            row(L("Screen Recording", "Gravação de Tela"),
-                L("Shows each virtual display over its half. Nothing leaves your Mac.", "Mostra cada monitor virtual sobre a sua metade. Nada sai do seu Mac."),
+            row(Voice.screenRecording,
+                Voice.screenRecordingDetail,
                 granted: screenRecording, action: Permissions.requestScreenRecording)
-            Text(L("If Splits is not in the list, drag Splits.app into it or use the + button.",
-                   "Se o Splits não aparecer na lista, arraste o Splits.app para ela ou use o botão +."))
+            Text(Voice.notInList)
                 .font(.footnote).foregroundStyle(.secondary)
             HStack {
                 if accessibility && screenRecording {
                     Spacer()
-                    Button(L("Done", "Pronto")) { Onboarding.close() }.keyboardShortcut(.defaultAction)
+                    Button(Voice.done) { Onboarding.close() }.keyboardShortcut(.defaultAction)
                 } else {
                     // macOS only confirms the permissions to Splits after it restarts
-                    Text(L("Enabled them in System Settings? Reopen Splits to apply.",
-                           "Ativou nos Ajustes? Reabra o Splits para aplicar."))
+                    Text(Voice.reopenHint)
                         .font(.callout)
                     Spacer()
-                    Button(L("Reopen Splits", "Reabrir o Splits")) { relaunch() }.keyboardShortcut(.defaultAction)
+                    Button(Voice.reopen) { relaunch() }.keyboardShortcut(.defaultAction)
                 }
             }
         }
@@ -1467,7 +1472,7 @@ struct OnboardingView: View {
                 Text(detail).font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
-            if !granted { Button(L("Allow", "Permitir"), action: action) }
+            if !granted { Button(Voice.allow, action: action) }
         }
     }
 

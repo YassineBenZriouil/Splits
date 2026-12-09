@@ -170,5 +170,5 @@ struct ExternalDisplay: Identifiable, Equatable {
     let isSplit: Bool
 
     /// "PA278CV (portrait)"
-    var menuTitle: String { "\(name) (\(isPortrait ? L("portrait", "vertical") : L("landscape", "horizontal")))" }
+    var menuTitle: String { "\(name) (\(isPortrait ? Voice.portrait : Voice.landscape))" }
 }
