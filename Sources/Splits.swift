@@ -55,7 +55,10 @@ struct SplitsApp: App {
 
 /// One part of a monitor: a virtual display plus the window that shows it over the physical region.
 final class Half: NSObject, SCStreamOutput {
-    let physicalID: CGDirectDisplayID
+    /// The physical monitor under this part. Can change when the monitor reconnects (sleep, cable).
+    var physicalID: CGDirectDisplayID
+    /// Stable key of that monitor, to find it again under a new ID.
+    let physicalKey: String
     let fraction: CGRect          // portion of the physical display (0...1)
     let display: CGVirtualDisplay
     /// Size of the virtual display in points (= the physical part, in points).
@@ -89,6 +92,7 @@ final class Half: NSObject, SCStreamOutput {
 
     init(physicalID: CGDirectDisplayID, fraction: CGRect, points: CGSize, name: String, layout: MonitorLayout) {
         self.physicalID = physicalID
+        self.physicalKey = Splitter.displayKey(physicalID)
         self.fraction = fraction
         self.name = name
         self.hiDPI = layout.hiDPI
@@ -326,6 +330,10 @@ final class Splitter: ObservableObject {
     private var sessionTick = 0
     /// True while the screens sleep or the session is locked: display changes are ignored.
     private var screensAway = false
+    /// When a split monitor went missing (nil while all are connected).
+    private var missingSince: Date?
+    /// How long a missing split monitor is waited for before its parts are removed.
+    nonisolated static let reconnectGrace: TimeInterval = 120
 
     init() {
         migrateLegacyKeys()
@@ -477,11 +485,38 @@ final class Splitter: ObservableObject {
 
         // Unplugged while split: a sleeping monitor stays online, so only offline ones are dropped.
         let online = Set(Self.onlineDisplays())
+        // A monitor that comes back (after sleep, standby or a cable wiggle) may get a new ID: find
+        // it by its key and put its parts back over it.
+        var rebound = false
+        for h in halves where !online.contains(h.physicalID) {
+            guard let id = online.first(where: { Self.displayKey($0) == h.physicalKey }) else { continue }
+            if let o = originalOrigins.removeValue(forKey: h.physicalID) { originalOrigins[id] = o }
+            h.physicalID = id
+            rebound = true
+        }
+        if rebound {
+            halves.forEach { $0.placeWindow() }
+            try? restartRouter()
+        }
         let gone = Set(halves.map(\.physicalID)).subtracting(online)
         if !gone.isEmpty {
+            // Monitors in standby disconnect and can take a while to come back after a wake. Keep the
+            // parts (and the windows on them) for a grace period before treating it as an unplug.
+            let since = missingSince ?? Date()
+            missingSince = since
+            if Date().timeIntervalSince(since) < Self.reconnectGrace {
+                scheduleCheck(after: 5)
+                return
+            }
+            missingSince = nil
             dropDisconnected(gone)
             scheduleCheck()   // plugged-in monitors are handled on the next pass
             return
+        }
+        if missingSince != nil {   // it came back: make sure the parts sit right over it
+            missingSince = nil
+            halves.forEach { $0.placeWindow() }
+            try? restartRouter()
         }
 
         if needsRecovery && !active && Permissions.accessibility {
