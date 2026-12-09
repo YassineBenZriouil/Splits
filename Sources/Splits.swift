@@ -17,7 +17,7 @@ struct SplitsApp: App {
     @StateObject private var split = Splitter()
 
     init() {
-        DispatchQueue.main.async { if !Permissions.allGranted { Onboarding.show() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if !Permissions.allGranted { Onboarding.show() } }
     }
 
     var body: some Scene {
@@ -371,9 +371,15 @@ final class Splitter: ObservableObject {
         }
 
         let connected = Set(externals.map(\.key))
+        // Permissions can read as missing for a moment after launch (or until they are granted):
+        // keep the monitors as "not seen yet" and look again, so the automatic split still happens.
+        if autoSplit && !Permissions.allGranted {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.scheduleCheck() }
+            return
+        }
         let appeared = connected.subtracting(lastSeen)
         lastSeen = connected
-        guard autoSplit, Permissions.allGranted else { return }
+        guard autoSplit else { return }
         let ids = externals
             .filter { appeared.contains($0.key) && selectedKeys.contains($0.key) }
             .map(\.id)
