@@ -45,7 +45,7 @@ struct SplitsApp: App {
                 .keyboardShortcut(",")
             Button(L("Permissions…", "Permissões…")) { Onboarding.show() }
             Divider()
-            Button(L("Quit", "Sair")) { split.stop(); NSApp.terminate(nil) }
+            Button(L("Quit", "Sair")) { split.quit() }
         } label: {
             Image(systemName: split.active ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
         }
@@ -294,7 +294,26 @@ final class Splitter: ObservableObject {
         scheduleCheck(after: 2)
     }
 
-    func toggle() { active ? stop() : start() }
+    func toggle() { active ? join() : start() }
+
+    /// Joins everything the careful way: full-screen windows on the parts leave full screen first,
+    /// then every window lands in the matching region of its physical monitor, and only then do the
+    /// parts disappear. (⌃⌥⌘J uses `stop()` directly: immediate, best effort.)
+    func join(then done: (() -> Void)? = nil) {
+        guard active, !busy else { if !active { done?() }; return }
+        run {
+            self.windowSweeper?.invalidate()   // it would move the windows straight back
+            self.windowSweeper = nil
+            await WindowMover.moveAsync(self.halves.map { ($0.virtualBounds, $0.physical) })
+            self.stop(moveWindows: false)
+            done?()
+        }
+    }
+
+    /// Quit from the menu: join first so no window is left on a part that is about to vanish.
+    func quit() {
+        if active && !busy { join { NSApp.terminate(nil) } } else { stop(); NSApp.terminate(nil) }
+    }
 
     /// Selects/deselects a display; while split is on, splits or joins only that display.
     func setSelected(_ id: CGDirectDisplayID, _ on: Bool) {
@@ -451,10 +470,26 @@ final class Splitter: ObservableObject {
     /// Splits the given displays with their saved layouts (default: landscape left/right, portrait
     /// top/bottom, two equal parts).
     private func add(_ ids: [CGDirectDisplayID]) async throws {
+        let ids = ids.filter { id in !halves.contains { $0.physicalID == id } }
+        guard !ids.isEmpty else { return }
+        let plans = ids.map { ($0, self.layout(for: Self.displayKey($0))) }
+        // Each part's region on its physical monitor, in the order the parts are created below
+        // (same rectangle as Half.physical).
+        let sources = plans.flatMap { id, layout -> [CGRect] in
+            let b = CGDisplayBounds(id)
+            return layout.partRects(on: b.size).map { p in
+                CGRect(x: b.minX + p.fraction.minX * b.width, y: b.minY + p.fraction.minY * b.height,
+                       width: p.fraction.width * b.width, height: p.fraction.height * b.height).integral
+            }
+        }
+        // Remember where every window is BEFORE anything changes: macOS shuffles windows when
+        // displays appear. Full-screen windows leave full screen first and will fill their part.
+        await WindowMover.leaveFullScreen(on: sources)
+        let snaps = WindowMover.snapshot(sources)
+
         var added: [Half] = []
         var used = Set(halves.map(\.name))
-        for id in ids where !halves.contains(where: { $0.physicalID == id }) {
-            let layout = self.layout(for: Self.displayKey(id))
+        for (id, layout) in plans {
             for part in layout.partRects(on: CGDisplayBounds(id).size) {
                 let name = Self.freeName(&used)
                 added.append(Half(physicalID: id, fraction: part.fraction, points: part.points, name: name, layout: layout))
@@ -469,8 +504,10 @@ final class Splitter: ObservableObject {
         for h in added { try await h.startCapture() }
         halves.forEach { $0.placeWindow() }
         try restartRouter()
-        // Windows: physical display -> parts, by position. Retried by the sweeper for stubborn ones.
-        WindowMover.move(added.map { ($0.physical, $0.virtualBounds) })
+        // Windows: physical regions -> parts, same place and size. The sweeper retries stubborn ones.
+        let destinations = added.map(\.virtualBounds)
+        WindowMover.apply(snaps, to: destinations)
+        WindowMover.moveOwn(Array(zip(sources, destinations)))
         identify()
     }
 
@@ -489,7 +526,7 @@ final class Splitter: ObservableObject {
         guard !gone.isEmpty else { return }
         router?.stop()
         router = nil
-        WindowMover.move(gone.map { ($0.virtualBounds, $0.physical) })   // windows: old parts -> physical display
+        await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) })   // windows: old parts -> physical display
         gone.forEach { $0.teardown() }
         halves.removeAll { $0.physicalID == id }
         try await Task.sleep(for: .milliseconds(1500))   // let the old virtual displays disappear
@@ -500,10 +537,10 @@ final class Splitter: ObservableObject {
     private func remove(_ id: CGDirectDisplayID) async throws {
         let gone = halves.filter { $0.physicalID == id }
         guard !gone.isEmpty else { return }
-        WindowMover.move(gone.map { ($0.virtualBounds, $0.physical) })   // windows: halves -> physical display
+        await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) })   // windows: parts -> physical display
         gone.forEach { $0.teardown() }
         halves.removeAll { $0.physicalID == id }
-        if halves.isEmpty { stop(); return }
+        if halves.isEmpty { stop(moveWindows: false); return }
         try await Task.sleep(for: .milliseconds(1500))
         restoreArrangement(originalOrigins)
         try await Task.sleep(for: .milliseconds(500))
@@ -567,7 +604,9 @@ final class Splitter: ObservableObject {
         CGCompleteDisplayConfiguration(cfg, .forSession)
     }
 
-    /// Joins everything. `moveWindows: false` when the monitor was unplugged (no physical place to go).
+    /// Joins everything at once. Windows are moved best effort without waiting for full-screen
+    /// animations (emergency ⌃⌥⌘J, errors); `join()` is the careful path. `moveWindows: false` when
+    /// the windows were already moved or the monitor was unplugged (no physical place to go).
     func stop(moveWindows: Bool = true) {
         windowSweeper?.invalidate()
         windowSweeper = nil
@@ -767,79 +806,238 @@ final class MouseRouter {
     }
 }
 
-/// Moves windows between regions by each window's center: on split, from the covered monitor into
-/// the part it was over (same relative place, shrunk to fit); on join, back. The sweeper calls it
-/// every second, so windows that open on the covered monitor, refuse a move, leave full screen or
-/// are un-minimised there are caught too.
+/// Pure geometry of moving windows between regions (no AppKit, unit-testable).
+enum WindowGeometry {
+    /// Windows with less than this share of their area in the source regions are not touched.
+    static let minShare: CGFloat = 0.25
+    /// A window covering this much of its region's visible area is "maximised" there: it fills the target.
+    static let fillShare: CGFloat = 0.95
+
+    static func area(_ r: CGRect) -> CGFloat { r.isNull || r.isEmpty ? 0 : r.width * r.height }
+
+    /// Index of the source region holding most of `frame`, or nil when the window belongs elsewhere:
+    /// under `minShare` of it is in the sources, or another display (`others`) holds more of it.
+    static func choose(_ frame: CGRect, sources: [CGRect], others: [CGRect] = []) -> Int? {
+        let total = area(frame)
+        guard total > 0 else { return nil }
+        let overlaps = sources.map { area($0.intersection(frame)) }
+        guard let best = overlaps.indices.max(by: { overlaps[$0] < overlaps[$1] }),
+              overlaps[best] / total >= minShare else { return nil }
+        if let other = others.map({ area($0.intersection(frame)) }).max(), other > overlaps[best] { return nil }
+        return best
+    }
+
+    /// True when the window fills (almost) all of the region's visible area.
+    static func isFilled(_ frame: CGRect, visible: CGRect) -> Bool {
+        let v = area(visible)
+        return v > 0 && area(frame.intersection(visible)) / v >= fillShare
+    }
+
+    /// Where a window lands: same place relative to its region (scaled if the regions differ in
+    /// size), shrunk to fit the target's visible area and kept inside it. Filled windows fill it.
+    static func target(for frame: CGRect, from: CGRect, to: CGRect, toVisible: CGRect, fill: Bool) -> CGRect {
+        let vis = toVisible.isNull || toVisible.isEmpty ? to : toVisible
+        if fill { return vis.integral }
+        let sx = from.width > 0 ? to.width / from.width : 1
+        let sy = from.height > 0 ? to.height / from.height : 1
+        let size = CGSize(width: min(frame.width, vis.width), height: min(frame.height, vis.height))
+        var o = CGPoint(x: to.minX + (frame.minX - from.minX) * sx, y: to.minY + (frame.minY - from.minY) * sy)
+        o.x = max(vis.minX, min(o.x, vis.maxX - size.width))
+        o.y = max(vis.minY, min(o.y, vis.maxY - size.height))
+        return CGRect(origin: o, size: size).integral
+    }
+
+    /// Frames equal within a couple of points (apps round, macOS nudges).
+    static func close(_ a: CGRect, _ b: CGRect, tolerance: CGFloat = 4) -> Bool {
+        abs(a.minX - b.minX) <= tolerance && abs(a.minY - b.minY) <= tolerance &&
+            abs(a.width - b.width) <= tolerance && abs(a.height - b.height) <= tolerance
+    }
+}
+
+/// Moves app windows between the physical monitor and its parts so split and join behave like
+/// drawing or erasing a line: every window keeps its place and size relative to the region it is
+/// in, maximised ones fill their new region, full-screen ones leave full screen and fill it.
+/// Only windows on each display's current Space are reachable through Accessibility: windows
+/// parked on other Spaces of a covered monitor stay there until that Space is shown.
 @MainActor
 enum WindowMover {
+    /// A window seen on a source region, with where it was and whether it should fill its target.
+    struct Snapshot {
+        let window: AXUIElement
+        let frame: CGRect
+        let region: Int
+        let source: CGRect
+        let fill: Bool
+    }
+
+    private static let roles: Set<String> = ["AXStandardWindow", "AXDialog", "AXSystemDialog", "AXFloatingWindow"]
     /// Failed moves per window: after a few, the window is shrunk before moving it again.
     private static var failures: [Int: Int] = [:]
     private static let shrinkAfter = 2
-    private static let roles: Set<String> = ["AXStandardWindow", "AXDialog", "AXSystemDialog", "AXFloatingWindow"]
+    /// Windows taken out of full screen by Splits: they fill their region once they are normal again.
+    private static var pendingFill: Set<Int> = []
+    /// When Splits last asked a window to leave full screen (so the sweeper does not repeat it).
+    private static var exitRequested: [Int: Date] = [:]
 
-    static func reset() { failures.removeAll() }
+    static func reset() { failures.removeAll(); pendingFill.removeAll(); exitRequested.removeAll() }
 
+    // MARK: Flows
+
+    /// Split or join: takes full-screen windows on the sources out of full screen (waiting for the
+    /// animation), then moves every window from `pairs[i].from` to `pairs[i].to`.
+    static func moveAsync(_ pairs: [(from: CGRect, to: CGRect)]) async {
+        guard !pairs.isEmpty else { return }
+        await leaveFullScreen(on: pairs.map(\.from))
+        apply(snapshot(pairs.map(\.from)), to: pairs.map(\.to))
+        moveOwn(pairs)
+    }
+
+    /// Best effort without waiting (emergency join, the 1 s sweeper): full-screen windows are asked
+    /// to leave full screen and are moved by a later pass; the rest move now.
     static func move(_ pairs: [(from: CGRect, to: CGRect)]) {
         guard !pairs.isEmpty else { return }
+        let sources = pairs.map(\.from)
+        let others = otherDisplays(than: sources)
+        for (w, frame, fullScreen) in windows() where fullScreen {
+            guard WindowGeometry.choose(frame, sources: sources, others: others) != nil else { continue }
+            let id = key(w)
+            if let at = exitRequested[id], Date().timeIntervalSince(at) < 3 { continue }
+            AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanFalse)
+            exitRequested[id] = Date()
+            pendingFill.insert(id)
+        }
+        apply(snapshot(sources), to: pairs.map(\.to))
+        moveOwn(pairs)
+    }
+
+    /// Takes the full-screen windows on `sources` out of full screen and waits (up to ~2.5 s) until
+    /// they are normal windows with a settled frame.
+    static func leaveFullScreen(on sources: [CGRect]) async {
+        let others = otherDisplays(than: sources)
+        let full = windows().filter { $0.fullScreen && WindowGeometry.choose($0.frame, sources: sources, others: others) != nil }
+        guard !full.isEmpty else { return }
+        for (w, _, _) in full {
+            AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanFalse)
+            pendingFill.insert(key(w))
+        }
+        var last: [CGRect?] = full.map { _ in nil }
+        for _ in 0..<10 {
+            try? await Task.sleep(for: .milliseconds(250))
+            let now = full.map { frameOf($0.window) }
+            let normal = full.allSatisfy { (value($0.window, "AXFullScreen") as? Bool) != true }
+            if normal && zip(now, last).allSatisfy({ a, b in
+                guard let a, let b else { return false }
+                return WindowGeometry.close(a, b, tolerance: 1)
+            }) { return }
+            last = now
+        }
+    }
+
+    /// Every movable window whose frame mostly lies on one of `sources` (and not on another display).
+    static func snapshot(_ sources: [CGRect]) -> [Snapshot] {
+        let others = otherDisplays(than: sources)
+        let visible = sources.map(visibleFrame)
+        var out: [Snapshot] = []
+        for (w, frame, fullScreen) in windows() where !fullScreen {
+            guard let i = WindowGeometry.choose(frame, sources: sources, others: others) else { continue }
+            let fill = pendingFill.contains(key(w)) || WindowGeometry.isFilled(frame, visible: visible[i])
+            out.append(Snapshot(window: w, frame: frame, region: i, source: sources[i], fill: fill))
+        }
+        return out
+    }
+
+    /// Places snapshotted windows on the matching destination regions.
+    static func apply(_ snaps: [Snapshot], to destinations: [CGRect]) {
+        let visible = destinations.map(visibleFrame)
+        for s in snaps where destinations.indices.contains(s.region) {
+            let id = key(s.window)
+            var t = WindowGeometry.target(for: s.frame, from: s.source, to: destinations[s.region],
+                                          toVisible: visible[s.region], fill: s.fill)
+            if (failures[id] ?? 0) >= shrinkAfter {   // stubborn window: smaller, then try again
+                t.size = CGSize(width: (t.width * 0.8).rounded(), height: (t.height * 0.8).rounded())
+            }
+            if place(s.window, from: s.frame, to: t, region: destinations[s.region]) {
+                failures[id] = nil
+                pendingFill.remove(id)
+                exitRequested[id] = nil
+            } else {
+                failures[id, default: 0] += 1   // the sweeper retries
+            }
+        }
+    }
+
+    /// Splits' own titled windows (settings, permissions) follow the same rules.
+    static func moveOwn(_ pairs: [(from: CGRect, to: CGRect)]) {
+        let sources = pairs.map(\.from)
+        let others = otherDisplays(than: sources)
+        for w in NSApp.windows where w.isVisible && w.styleMask.contains(.titled) {
+            let cg = cgRect(w.frame)
+            guard let i = WindowGeometry.choose(cg, sources: sources, others: others) else { continue }
+            let t = WindowGeometry.target(for: cg, from: sources[i], to: pairs[i].to,
+                                          toVisible: visibleFrame(pairs[i].to), fill: false)
+            w.setFrame(cocoaRect(t), display: true)
+        }
+    }
+
+    // MARK: Accessibility
+
+    /// Size first when shrinking (macOS bounces a window that does not fit the display it is moved
+    /// to), then position, size, position (some apps nudge the origin when resized). One retry.
+    private static func place(_ w: AXUIElement, from frame: CGRect, to t: CGRect, region: CGRect) -> Bool {
+        for _ in 0..<2 {
+            let current = frameOf(w) ?? frame
+            if current.width > t.width || current.height > t.height { set(w, size: t.size) }
+            set(w, position: t.origin)
+            set(w, size: t.size)
+            set(w, position: t.origin)
+            guard let now = frameOf(w) else { return false }
+            if WindowGeometry.close(now, t) { return true }
+        }
+        // Not exact (minimum sizes, app constraints): fine as long as it is on the right region.
+        guard let now = frameOf(w) else { return false }
+        return region.contains(CGPoint(x: now.midX, y: now.midY))
+    }
+
+    /// Movable windows of other apps: standard windows and dialogs, not minimised, not the
+    /// full-screen toolbar strips (AXUnknown).
+    private static func windows() -> [(window: AXUIElement, frame: CGRect, fullScreen: Bool)] {
         let me = ProcessInfo.processInfo.processIdentifier
+        var out: [(AXUIElement, CGRect, Bool)] = []
         for app in NSWorkspace.shared.runningApplications
         where app.processIdentifier != me && (app.activationPolicy == .regular || app.activationPolicy == .accessory) {
             let ax = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(ax, 0.5)   // a hung app must not freeze Splits
-            guard let windows = value(ax, kAXWindowsAttribute) as? [AXUIElement] else { continue }
-            for w in windows {
+            guard let list = value(ax, kAXWindowsAttribute) as? [AXUIElement] else { continue }
+            for w in list {
                 AXUIElementSetMessagingTimeout(w, 0.5)
+                guard let sub = value(w, kAXSubroleAttribute) as? String, roles.contains(sub) else { continue }
                 if (value(w, kAXMinimizedAttribute) as? Bool) == true { continue }   // caught when restored
-                if let sub = value(w, kAXSubroleAttribute) as? String, !roles.contains(sub) { continue }
-                guard let frame = frameOf(w), frame.width > 0, frame.height > 0,
-                      let pair = pairs.first(where: { $0.from.contains(CGPoint(x: frame.midX, y: frame.midY)) }) else { continue }
-                if (value(w, "AXFullScreen") as? Bool) == true {
-                    // A full-screen window lives in its own space on the covered monitor: take it out
-                    // of full screen; the next sweep moves it once the animation is over.
-                    AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanFalse)
-                    continue
-                }
-                place(w, frame, pair)
+                guard let frame = frameOf(w), frame.width > 0, frame.height > 0 else { continue }
+                out.append((w, frame, (value(w, "AXFullScreen") as? Bool) == true))
             }
         }
-        moveOwn(pairs)
+        return out
     }
 
-    /// Where a window lands: same relative position in the target region, shrunk to fit.
-    static func target(for frame: CGRect, _ pair: (from: CGRect, to: CGRect), shrink: Bool = false) -> CGRect {
-        var size = CGSize(width: min(frame.width, pair.to.width), height: min(frame.height, pair.to.height))
-        if shrink { size = CGSize(width: min(size.width, pair.to.width * 0.8), height: min(size.height, pair.to.height * 0.8)) }
-        var o = CGPoint(x: pair.to.minX + (frame.minX - pair.from.minX) * pair.to.width / pair.from.width,
-                        y: pair.to.minY + (frame.minY - pair.from.minY) * pair.to.height / pair.from.height)
-        o.x = max(pair.to.minX, min(o.x, pair.to.maxX - size.width))
-        o.y = max(pair.to.minY, min(o.y, pair.to.maxY - size.height))
-        return CGRect(origin: o, size: size)
+    /// Bounds of the active displays that do not overlap the sources (a window mostly on one of
+    /// them belongs there and is left alone).
+    private static func otherDisplays(than sources: [CGRect]) -> [CGRect] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var n: UInt32 = 0
+        CGGetActiveDisplayList(32, &ids, &n)
+        return ids.prefix(Int(n)).map { CGDisplayBounds($0) }
+            .filter { d in !sources.contains { !$0.intersection(d).isNull && WindowGeometry.area($0.intersection(d)) > 0 } }
     }
 
-    private static func place(_ w: AXUIElement, _ frame: CGRect, _ pair: (from: CGRect, to: CGRect)) {
-        let id = Int(bitPattern: CFHash(w))
-        let t = target(for: frame, pair, shrink: (failures[id] ?? 0) >= shrinkAfter)
-        // Position first (moves the window onto the target display, where the size fits), then
-        // size, then position again (some apps nudge the origin when resized).
-        set(w, position: t.origin)
-        set(w, size: t.size)
-        set(w, position: t.origin)
-        if let now = frameOf(w), pair.to.contains(CGPoint(x: now.midX, y: now.midY)) {
-            failures[id] = nil
-        } else {
-            failures[id, default: 0] += 1   // the sweeper retries, shrinking after a few failures
-        }
+    /// The part of `rect` not taken by a menu bar or the Dock, in CG coordinates.
+    static func visibleFrame(_ rect: CGRect) -> CGRect {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        guard let screen = NSScreen.screens.first(where: { cgRect($0.frame).contains(center) }) else { return rect }
+        let v = cgRect(screen.visibleFrame).intersection(rect)
+        return v.isNull || v.isEmpty ? rect : v
     }
 
-    /// Splits' own titled windows (settings, permissions) follow the same rule.
-    private static func moveOwn(_ pairs: [(from: CGRect, to: CGRect)]) {
-        for w in NSApp.windows where w.isVisible && w.styleMask.contains(.titled) {
-            let cg = cgRect(w.frame)
-            guard let pair = pairs.first(where: { $0.from.contains(CGPoint(x: cg.midX, y: cg.midY)) }) else { continue }
-            w.setFrame(cocoaRect(target(for: cg, pair)), display: true)
-        }
-    }
+    private static func key(_ w: AXUIElement) -> Int { Int(bitPattern: CFHash(w)) }
 
     private static func value(_ e: AXUIElement, _ attr: String) -> CFTypeRef? {
         var v: CFTypeRef?

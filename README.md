@@ -16,7 +16,7 @@ macOS cannot split a physical display, so Splits fakes it:
 1. For each part, it creates a **virtual display** of exactly that size (same refresh rate as the monitor unless you pick one, 60 Hz fallback).
 2. It streams each virtual display with **ScreenCaptureKit** into a borderless window that covers the matching part of the physical monitor.
 3. It **routes the mouse**: the cursor moves at native speed inside a part and is teleported only when it crosses into another part or display, so movement follows what you see. The cursor never reaches the covered monitor itself. It is drawn on top in real time, not taken from the video.
-4. Windows on the monitor are moved into the part they were over (by their center, same relative place, shrunk to fit) when you split, and back when you join. Every second Splits also moves any window that lands on the covered monitor: new windows, windows restored from the Dock, windows that left full screen, and windows that refused the first move (those are shrunk and tried again).
+4. Split and join work like drawing or erasing a line: each window keeps its place and size within the part it is in (a window across the line goes to the part holding most of it, shrunk to fit), maximised windows fill their new part, and full-screen windows leave full screen and fill it. While split, Splits also moves any window that lands on the covered monitor (new windows, windows restored from the Dock, windows that refused the first move) into its part every second.
 
 **The real monitor stays listed in System Settings → Displays.** It is what shows the video of the parts,
 so macOS has to keep it on; there is no way to hide a connected display. Splits keeps everything off it
