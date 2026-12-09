@@ -8,6 +8,8 @@
 
 A macOS menu bar app that splits an external monitor into 2 to 4 independent screens. Each one gets its own menu bar, its own full-screen space and its own Mission Control, and your windows stay where you left them when you split or join.
 
+**[ybz-splits.vercel.app](https://ybz-splits.vercel.app)**
+
 <p>
   <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6-111111?style=flat-square" />
   <img alt="SwiftUI and AppKit" src="https://img.shields.io/badge/SwiftUI_·_AppKit-111111?style=flat-square" />
