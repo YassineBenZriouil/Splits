@@ -20,7 +20,7 @@ It needs two permissions: Screen Recording and Accessibility.
 There is no Xcode project and no package manager.
 
 - `./build.sh` builds `build/Splits.app`: it writes the Info.plist, compiles with `swiftc` and signs.
-- `./build.sh --install` does the same, then kills the running copy (`pkill -f Splits.app/Contents/MacOS`), replaces `/Applications/Splits.app` and opens it. **This restarts the user's live app.** If it is split, the windows on its parts get moved by macOS. Ask before installing when the user is working.
+- `./build.sh --install` does the same, then kills the running copy (`pkill -f Splits.app/Contents/MacOS`), replaces `~/Documents/App/Splits.app` (where the user keeps every app they run; `/Applications` on machines without that folder) and opens it. **This restarts the user's live app.** If it is split, the windows on its parts get moved by macOS. Ask before installing when the user is working.
 - To compile-check without touching `build/`:
   `swiftc -O -parse-as-library -import-objc-header Sources/VirtualDisplay.h Sources/*.swift -o <scratch>/splits-check`
 - The build compiles `Sources/*.swift`, so **source files must stay flat in `Sources/`**. Subfolders are not compiled.
@@ -30,7 +30,7 @@ There is no Xcode project and no package manager.
 
 - macOS ties the Screen Recording and Accessibility permissions to the app's designated requirement. `build.sh` signs with a local self-signed identity, **"Splits Local Signing"**, from the login keychain when it's there. The requirement is then `identifier "com.ybz.splits" and certificate leaf = H"…"`, which stays the same across rebuilds, so the permissions survive.
 - Without that identity it falls back to ad-hoc signing (`codesign -s -`). Every rebuild is then a new app to macOS and both permissions must be granted again.
-- Check the signature with `codesign -dr - /Applications/Splits.app`.
+- Check the signature with `codesign -dr - ~/Documents/App/Splits.app`.
 - To reset permissions while debugging, run `tccutil reset ScreenCapture com.ybz.splits` and `tccutil reset Accessibility com.ybz.splits`. Screen Recording has to be enabled in the **top** list of "Screen & System Audio Recording", not "System Audio Recording Only".
 - The bundle ID is `com.ybz.splits` and the version is `0.1.0`. Both are set in `build.sh`.
 

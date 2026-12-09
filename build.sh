@@ -1,5 +1,6 @@
 #!/bin/zsh
-# Builds Splits.app into ./build. With --install, also copies it to /Applications and opens it.
+# Builds Splits.app into ./build. With --install, also copies it to ~/Documents/App (if that
+# folder exists, else /Applications) and opens it.
 set -e
 cd "$(dirname "$0")"
 
@@ -40,8 +41,11 @@ echo "Built $APP"
 
 if [[ "$1" == "--install" ]]; then
   pkill -f Splits.app/Contents/MacOS || true
-  rm -rf /Applications/Splits.app
-  cp -R $APP /Applications/
-  open /Applications/Splits.app
-  echo "Installed /Applications/Splits.app"
+  # The author keeps the apps they run in ~/Documents/App; everyone else gets /Applications.
+  DEST_DIR=/Applications
+  [[ -d "$HOME/Documents/App" ]] && DEST_DIR="$HOME/Documents/App"
+  rm -rf "$DEST_DIR/Splits.app"
+  cp -R $APP "$DEST_DIR/"
+  open "$DEST_DIR/Splits.app"
+  echo "Installed $DEST_DIR/Splits.app"
 fi
