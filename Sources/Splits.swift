@@ -175,8 +175,6 @@ final class Half: NSObject, SCStreamOutput {
             layer.isOpaque = true
             videoLayer.contentsGravity = .resize
             videoLayer.isOpaque = true
-            videoLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-            videoLayer.frame = CGRect(origin: .zero, size: frame.size)
             layer.addSublayer(videoLayer)
             // Layer first, then wantsLayer: a layer-hosting view, which AppKit leaves alone
             w.contentView?.layer = layer
@@ -187,6 +185,13 @@ final class Half: NSObject, SCStreamOutput {
             window = w
         }
         window?.setFrame(frame, display: true)
+        // The video always covers exactly the window. No autoresizing mask: the root layer starts at
+        // zero size, so a mask would grow the video by the window size again (2x, cropped).
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.frame = CGRect(origin: .zero, size: frame.size)
+        videoLayer.frame = CGRect(origin: .zero, size: frame.size)
+        CATransaction.commit()
         window?.orderFrontRegardless()
     }
 
