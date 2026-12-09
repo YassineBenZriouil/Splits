@@ -67,8 +67,15 @@ final class Half: NSObject, SCStreamOutput {
     let captureSize: CGSize
     var window: NSWindow?
     var stream: SCStream?
+    /// Hosts the video and the cursor. The window's view is layer-hosting, so AppKit never touches it.
     private let layer = CALayer()
+    /// The captured frames. Implicit animations are off: a new frame replaces the old one at once
+    /// instead of cross-fading over ~0.25 s (which made the parts look slow and smeary).
+    private let videoLayer = CALayer()
     private let cursorLayer = CALayer()
+    /// The frame on screen, kept alive until the next one replaces it (only touched on the capture queue).
+    private var currentFrame: CVPixelBuffer?
+    private let captureQueue: DispatchQueue
 
     var virtualID: CGDirectDisplayID { display.displayID }
     var virtualBounds: CGRect { CGDisplayBounds(virtualID) }
@@ -124,7 +131,13 @@ final class Half: NSObject, SCStreamOutput {
             display.applySettings(settings)
         }
         refreshRate = rate
+        captureQueue = DispatchQueue(label: "splits.capture.\(name)", qos: .userInteractive)
         super.init()
+        let still: [String: CAAction] = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
+                                         "frame": NSNull(), "hidden": NSNull(), "sublayers": NSNull()]
+        layer.actions = still
+        videoLayer.actions = still
+        cursorLayer.actions = still
     }
 
     /// Forces the virtual display into its intended mode: logical size = the part's size in points,
@@ -157,10 +170,16 @@ final class Half: NSObject, SCStreamOutput {
             w.backgroundColor = .black
             w.sharingType = .none
             w.isReleasedWhenClosed = false
-            layer.contentsGravity = .resize
             layer.backgroundColor = NSColor.black.cgColor
-            w.contentView?.wantsLayer = true
+            layer.isOpaque = true
+            videoLayer.contentsGravity = .resize
+            videoLayer.isOpaque = true
+            videoLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            videoLayer.frame = CGRect(origin: .zero, size: frame.size)
+            layer.addSublayer(videoLayer)
+            // Layer first, then wantsLayer: a layer-hosting view, which AppKit leaves alone
             w.contentView?.layer = layer
+            w.contentView?.wantsLayer = true
             cursorLayer.isHidden = true
             cursorLayer.zPosition = 10
             layer.addSublayer(cursorLayer)
@@ -187,9 +206,11 @@ final class Half: NSObject, SCStreamOutput {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(refreshRate.rounded()))
         cfg.showsCursor = false   // the cursor is drawn on top in real time (MouseRouter)
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.queueDepth = 5
+        cfg.queueDepth = 6
+        cfg.capturesAudio = false
+        cfg.scalesToFit = false
         let s = SCStream(filter: SCContentFilter(display: scDisplay, excludingWindows: []), configuration: cfg, delegate: nil)
-        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "splits.\(virtualID)"))
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
         try await s.startCapture()
         stream = s
     }
@@ -200,7 +221,13 @@ final class Half: NSObject, SCStreamOutput {
               let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let pb = buffer.imageBuffer,
               let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
-        DispatchQueue.main.async { self.layer.contents = surface }
+        // Shown straight from the capture queue (no hop through the main thread, which the
+        // window sweeper and SwiftUI can keep busy), in an explicit transaction with no animation.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.contents = surface
+        CATransaction.commit()
+        currentFrame = pb   // keeps the surface alive while it is on screen
     }
 
     /// Draws the cursor at v (global coordinates on the virtual display), or hides it when nil.
@@ -224,6 +251,7 @@ final class Half: NSObject, SCStreamOutput {
     func teardown() {
         stream?.stopCapture { _ in }
         window?.orderOut(nil)
+        captureQueue.async { self.currentFrame = nil }
     }
 }
 
@@ -485,7 +513,7 @@ final class Splitter: ObservableObject {
         windowSweeper = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.busy, !self.halves.isEmpty else { return }
-                WindowMover.move(self.halves.map { ($0.physical, $0.virtualBounds) })
+                WindowMover.sweep(self.halves.map { ($0.physical, $0.virtualBounds) })
                 self.sessionTick += 1
                 if self.sessionTick % 5 == 0 { self.saveSession() }
             }
@@ -560,9 +588,17 @@ final class Splitter: ObservableObject {
 
     /// Crash recovery: where every window on a part would land on its physical monitor if Splits
     /// joined now. Saved while split; read at the next launch if this run dies.
+    /// Signature of the windows on the parts at the last save: unchanged layout, no Accessibility work.
+    private var savedSignature: [String] = []
+
     private func saveSession() {
         guard active, !halves.isEmpty else { return }
-        SplitSession.save(WindowMover.sessionEntries(halves.map { ($0.virtualBounds, $0.physical) }))
+        let regions = halves.map(\.virtualBounds)
+        let signature = WindowMover.cgSignature(on: regions)
+        guard signature != savedSignature else { return }
+        savedSignature = signature
+        SplitSession.save(WindowMover.sessionEntries(halves.map { ($0.virtualBounds, $0.physical) },
+                                                     only: WindowMover.pids(on: regions)))
     }
 
     /// "Splits 1", "Splits 2"…: the lowest number not in use.
@@ -1067,13 +1103,51 @@ enum WindowMover {
         moveOwn(pairs)
     }
 
+    /// The 1 s sweep while split. Asking every app for its windows over Accessibility is slow and
+    /// runs on the main thread, so first a cheap window-server query finds the apps that actually
+    /// have a window on the covered monitor; usually none, and the sweep costs almost nothing.
+    static func sweep(_ pairs: [(from: CGRect, to: CGRect)]) {
+        let pids = pids(on: pairs.map(\.from))
+        guard !pids.isEmpty else { return }
+        move(pairs, only: pids)
+    }
+
+    /// Apps (other than Splits) with a normal window overlapping `regions`, from the window server
+    /// (no Accessibility round trips). Includes windows in other Spaces and full-screen ones.
+    static func pids(on regions: [CGRect]) -> Set<pid_t> {
+        Set(cgWindows(on: regions).map(\.pid))
+    }
+
+    /// Cheap fingerprint of the windows overlapping `regions` (to skip work when nothing moved).
+    static func cgSignature(on regions: [CGRect]) -> [String] {
+        cgWindows(on: regions).map { "\($0.pid):\($0.number):\(Int($0.bounds.minX)),\(Int($0.bounds.minY)),\(Int($0.bounds.width)),\(Int($0.bounds.height))" }.sorted()
+    }
+
+    private static func cgWindows(on regions: [CGRect]) -> [(pid: pid_t, number: Int, bounds: CGRect)] {
+        let me = ProcessInfo.processInfo.processIdentifier
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        var out: [(pid_t, Int, CGRect)] = []
+        for w in list {
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != me,
+                  let dict = w[kCGWindowBounds as String] as? NSDictionary,
+                  let b = CGRect(dictionaryRepresentation: dict), b.width > 40, b.height > 40 else { continue }
+            let overlap = regions.map { WindowGeometry.area($0.intersection(b)) }.max() ?? 0
+            guard overlap >= WindowGeometry.area(b) * 0.25 else { continue }
+            out.append((pid, w[kCGWindowNumber as String] as? Int ?? 0, b))
+        }
+        return out
+    }
+
     /// Best effort without waiting (emergency join, the 1 s sweeper): full-screen windows are asked
     /// to leave full screen and are moved by a later pass; the rest move now.
-    static func move(_ pairs: [(from: CGRect, to: CGRect)], joining: Bool = false) {
+    /// `only`: restrict the Accessibility queries to these apps.
+    static func move(_ pairs: [(from: CGRect, to: CGRect)], joining: Bool = false, only: Set<pid_t>? = nil) {
         guard !pairs.isEmpty else { return }
         let sources = pairs.map(\.from)
         let others = otherDisplays(than: sources)
-        for (w, frame, fullScreen) in windows() where fullScreen {
+        let found = windows(only: only)
+        for (w, frame, fullScreen) in found where fullScreen {
             guard WindowGeometry.choose(frame, sources: sources, others: others) != nil else { continue }
             let id = key(w)
             if let at = exitRequested[id], Date().timeIntervalSince(at) < 3 { continue }
@@ -1081,7 +1155,7 @@ enum WindowMover {
             exitRequested[id] = Date()
             pendingFill.insert(id)
         }
-        apply(snapshot(sources), to: pairs.map(\.to), joining: joining)
+        apply(snapshot(sources, from: found.filter { !$0.fullScreen }), to: pairs.map(\.to), joining: joining)
         moveOwn(pairs)
     }
 
@@ -1110,11 +1184,12 @@ enum WindowMover {
     }
 
     /// Every movable window whose frame mostly lies on one of `sources` (and not on another display).
-    static func snapshot(_ sources: [CGRect]) -> [Snapshot] {
+    static func snapshot(_ sources: [CGRect],
+                         from list: [(window: AXUIElement, frame: CGRect, fullScreen: Bool)]? = nil) -> [Snapshot] {
         let others = otherDisplays(than: sources)
         let visible = sources.map(visibleFrame)
         var out: [Snapshot] = []
-        for (w, frame, fullScreen) in windows() where !fullScreen {
+        for (w, frame, fullScreen) in list ?? windows() where !fullScreen {
             guard let i = WindowGeometry.choose(frame, sources: sources, others: others) else { continue }
             let fill = pendingFill.contains(key(w)) || WindowGeometry.isFilled(frame, visible: visible[i])
             out.append(Snapshot(window: w, frame: frame, region: i, source: sources[i], fill: fill))
@@ -1185,11 +1260,12 @@ enum WindowMover {
 
     /// Movable windows of other apps: standard windows and dialogs, not minimised, not the
     /// full-screen toolbar strips (AXUnknown).
-    private static func windows() -> [(window: AXUIElement, frame: CGRect, fullScreen: Bool)] {
+    private static func windows(only: Set<pid_t>? = nil) -> [(window: AXUIElement, frame: CGRect, fullScreen: Bool)] {
         let me = ProcessInfo.processInfo.processIdentifier
         var out: [(AXUIElement, CGRect, Bool)] = []
         for app in NSWorkspace.shared.runningApplications
-        where app.processIdentifier != me && (app.activationPolicy == .regular || app.activationPolicy == .accessory) {
+        where app.processIdentifier != me && (app.activationPolicy == .regular || app.activationPolicy == .accessory)
+            && (only?.contains(app.processIdentifier) ?? true) {
             let ax = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(ax, 0.5)   // a hung app must not freeze Splits
             guard let list = value(ax, kAXWindowsAttribute) as? [AXUIElement] else { continue }
@@ -1232,9 +1308,9 @@ enum WindowMover {
     // MARK: Crash recovery
 
     /// Where each window on the parts would land on its physical monitor if Splits joined now.
-    static func sessionEntries(_ pairs: [(from: CGRect, to: CGRect)]) -> [SplitSession.Entry] {
+    static func sessionEntries(_ pairs: [(from: CGRect, to: CGRect)], only: Set<pid_t>? = nil) -> [SplitSession.Entry] {
         let visible = pairs.map { visibleFrame($0.to) }
-        return snapshot(pairs.map(\.from)).compactMap { s in
+        return snapshot(pairs.map(\.from), from: windows(only: only)).compactMap { s in
             var t = WindowGeometry.target(for: s.frame, from: s.source, to: pairs[s.region].to,
                                           toVisible: visible[s.region], fill: s.fill)
             if !s.fill, let size = shrunk[key(s.window)] {
