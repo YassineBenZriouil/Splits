@@ -324,6 +324,8 @@ final class Splitter: ObservableObject {
     private var needsRecovery = false
     /// Seconds between saves of the window positions while split (crash recovery).
     private var sessionTick = 0
+    /// True while the screens sleep or the session is locked: display changes are ignored.
+    private var screensAway = false
 
     init() {
         migrateLegacyKeys()
@@ -341,8 +343,24 @@ final class Splitter: ObservableObject {
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { if self?.active == true { self?.stop() } }
         }
-        watchers = [(NotificationCenter.default, screens), (NSWorkspace.shared.notificationCenter, wake),
-                    (NotificationCenter.default, terminate)]
+        // Screens asleep or the session locked: the window server reports no active displays and
+        // external monitors may drop offline for a moment. Nothing is torn down meanwhile; the
+        // displays are looked at again once the screens are back.
+        let ws = NSWorkspace.shared.notificationCenter
+        let dist = DistributedNotificationCenter.default()
+        let pause: @Sendable (Notification) -> Void = { [weak self] _ in Task { @MainActor in self?.screensAway = true } }
+        let resume: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor in
+                self?.screensAway = false
+                self?.scheduleCheck(after: 3)
+            }
+        }
+        let sleep = ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: pause)
+        let woke = ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main, using: resume)
+        let lock = dist.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: pause)
+        let unlock = dist.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main, using: resume)
+        watchers = [(NotificationCenter.default, screens), (ws, wake),
+                    (NotificationCenter.default, terminate), (ws, sleep), (ws, woke), (dist, lock), (dist, unlock)]
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)   // handled below, on the main queue
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -448,6 +466,12 @@ final class Splitter: ObservableObject {
     /// Handles unplugged monitors (drop their halves) and newly plugged selected ones (split them).
     private func checkDisplays() {
         if busy { scheduleCheck(); return }   // a split/join is running: look again when it is done
+        if screensAway { return }             // looked at again when the screens are back
+        // No active display at all: the screens are off or the session is not on the console
+        // (sleep, lock, fast user switching). Not an unplug: wait.
+        var activeCount: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &activeCount)
+        if activeCount == 0 { scheduleCheck(after: 3); return }
         refreshExternals()
         openAtLogin = SMAppService.mainApp.status == .enabled
 
@@ -543,6 +567,7 @@ final class Splitter: ObservableObject {
         Task {
             do { try await work() } catch { self.stop(); self.error = error.localizedDescription }
             busy = false
+            if active && halves.isEmpty { self.stop(moveWindows: false) }   // nothing left split
             if active { status = Voice.split(halves.count) }
         }
     }
