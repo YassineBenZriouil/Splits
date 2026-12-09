@@ -92,8 +92,9 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
     /// instead of cross-fading over ~0.25 s (which made the parts look slow and smeary).
     private let videoLayer = CALayer()
     private let cursorLayer = CALayer()
-    /// The frame on screen, kept alive until the next one replaces it (only touched on the capture queue).
+    /// The frame on screen and the one before it, kept alive while the compositor may use them (main thread only).
     private var currentFrame: CVPixelBuffer?
+    private var previousFrame: CVPixelBuffer?
     private let captureQueue: DispatchQueue
     /// Called (from any queue) when macOS stops this part's capture with an error.
     var onStreamError: (@Sendable (String) -> Void)?
@@ -322,13 +323,17 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
               let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let pb = buffer.imageBuffer,
               let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
-        // Shown straight from the capture queue (no hop through the main thread, which the
-        // window sweeper and SwiftUI can keep busy), in an explicit transaction with no animation.
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        videoLayer.contents = surface
-        CATransaction.commit()
-        currentFrame = pb   // keeps the surface alive while it is on screen
+        // Shown on the main thread (layer updates from a background thread made the parts flash),
+        // with animations off. The previous frame stays retained too: the compositor can still be
+        // showing it, and releasing it early lets the capture pool reuse that surface mid-display.
+        DispatchQueue.main.async { [self] in
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            videoLayer.contents = surface
+            CATransaction.commit()
+            previousFrame = currentFrame
+            currentFrame = pb
+        }
         frames += 1
         if frames == 1 {
             SplitsLog.info(.capture, "\(name): first frame", "\(SplitsLog.ms(since: captureStart)) ms after start, "
@@ -363,8 +368,8 @@ final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
             if let error { SplitsLog.warning(.capture, "\(name): stopping the capture failed", error.localizedDescription) }
         }
         window?.orderOut(nil)
+        DispatchQueue.main.async { self.currentFrame = nil; self.previousFrame = nil }
         captureQueue.async {
-            self.currentFrame = nil
             let secs = Date().timeIntervalSince(self.captureStart)
             let fps = secs > 0 ? Double(self.frames) / secs : 0
             SplitsLog.info(.capture, "\(name): torn down", "\(self.frames) frames in \(Int(secs)) s (\(String(format: "%.1f", fps)) fps average)")
