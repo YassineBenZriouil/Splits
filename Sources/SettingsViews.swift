@@ -218,7 +218,7 @@ private struct MonitorDetail<B: SplitsBackend>: View {
         _ = backend.layoutVersion
         return backend.layout(for: display.key)
     }
-    private var shown: MonitorLayout { draft ?? saved }
+    private var shown: MonitorLayout { draft ?? saved.normalized(on: display.size) }
 
     private func save(_ l: MonitorLayout) { backend.setLayout(l, for: display.key) }
 
@@ -396,7 +396,8 @@ struct MonitorPreview: View {
     /// to halves, thirds and quarters when close.
     private func moved(divider i: Int, to pos: CGFloat) -> MonitorLayout {
         let e = boundaries(layout.sizes)
-        let lo = e[i - 1] + MonitorLayout.minFraction, hi = e[i + 1] - MonitorLayout.minFraction
+        let minF = CGFloat(MonitorLayout.minFraction(for: size, sideBySide: layout.isSideBySide(on: size), parts: layout.parts))
+        let lo = e[i - 1] + minF, hi = e[i + 1] - minF
         var p = min(max(pos, lo), hi)
         for s in [1.0 / 2, 1.0 / 3, 2.0 / 3, 1.0 / 4, 3.0 / 4] where abs(p - s) < 0.015 && s >= lo && s <= hi {
             p = s
