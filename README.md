@@ -25,6 +25,7 @@ A macOS menu bar app that splits an external monitor into 2 to 4 independent scr
   <a href="#install">Install</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#how-it-works">How it works</a> ·
+  <a href="#privacy-and-the-recording-indicator">Privacy</a> ·
   <a href="#architecture">Architecture</a>
 </p>
 
@@ -192,7 +193,7 @@ Splits isn't notarised by Apple. If macOS refuses to open it, go to **System Set
 On first launch, a window asks for two permissions:
 
 1. **Accessibility** moves windows into the parts and routes the pointer. Click **Allow**, then switch **Splits** on in the list.
-2. **Screen Recording** shows each part on the monitor. Click **Allow**, then switch **Splits** on in the **top** list, *Screen & System Audio Recording*. The *System Audio Recording Only* list below it is the wrong one.
+2. **Screen Recording** shows each part on the monitor. Click **Allow**, then switch **Splits** on in the **top** list, *Screen & System Audio Recording*. The *System Audio Recording Only* list below it is the wrong one. Splits records only its own virtual screens, to show them on your monitor. No picture is saved or sent (see [Privacy](#privacy-and-the-recording-indicator)).
 3. If Splits isn't in a list, click **+**, choose **Splits** in Applications and switch it on.
 4. Click **Reopen Splits**. macOS only confirms the permissions after a restart.
 
@@ -265,8 +266,23 @@ macOS can't split a physical display, so Splits fakes it convincingly:
 - **Private API.** `CGVirtualDisplay` may change or disappear in a future macOS release.
 - **The real monitor stays in System Settings → Displays.** It's the screen that shows the parts, so macOS has to keep it on. Splits keeps every window and the pointer off it, so in practice you only use the parts.
 - **Other Spaces are out of reach.** Only windows on the monitor's current Space can be moved. Windows on its other Spaces stay there until you switch to them; minimised windows move when you restore them.
-- **The parts are video.** Expect a little latency and some GPU and battery use (more with sharp text). macOS shows its screen-recording indicator while split.
+- **The parts are video.** Expect a little latency and some GPU and battery use (more with sharp text). macOS shows its screen-recording indicator while split ([why](#privacy-and-the-recording-indicator)).
 - **The built-in display is never split.**
+
+<br />
+
+## Privacy and the recording indicator
+
+While a monitor is split, macOS shows its screen-recording indicator in the menu bar. That's expected, and here's why.
+
+macOS doesn't draw virtual screens anywhere. To show Splits 1, 2 and the rest on your monitor, Splits records each virtual screen with ScreenCaptureKit and plays it back, live, in a window over the matching part of the real monitor. That recording is the only way to do it, and macOS doesn't let any app hide the indicator.
+
+- **What's captured:** only Splits' own virtual screens. Never your other displays, never audio.
+- **What isn't:** no saved images and no network. Splits has no network code at all. Each frame goes straight to your monitor and is replaced by the next one. The only things Splits saves are its settings and, while split, which windows sit on each part (app, title and position) so it can put them back after a crash. That record is cleared when you join.
+- **When it shows:** only while a monitor is split. Join, or press ⌃⌥⌘J, and the indicator goes with it.
+- **The occasional prompt:** now and then macOS asks whether Splits may keep recording the screen. Choose **Allow**, or the parts go dark.
+
+The same explanation is in the app, under **Settings → Behaviour**.
 
 <br />
 

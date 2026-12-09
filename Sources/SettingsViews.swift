@@ -494,6 +494,17 @@ private struct BehaviourPane<B: SplitsBackend>: View {
                 }
             }
             YBZCard(padding: YBZSpace.s5) {
+                CardTitle(Voice.recordingTitle).padding(.bottom, YBZSpace.s2)
+                Text(Voice.recordingWhy)
+                    .font(YBZType.body).foregroundStyle(c.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, YBZSpace.s3)
+                SettingsRow(label: Voice.recordingWhatLabel, help: Voice.recordingWhat) { EmptyView() }
+                SettingsRow(label: Voice.recordingNotLabel, help: Voice.recordingNot) { EmptyView() }
+                SettingsRow(label: Voice.recordingWhenLabel, help: Voice.recordingWhen) { EmptyView() }
+                SettingsRow(label: Voice.recordingPromptLabel, help: Voice.recordingPrompt, last: true) { EmptyView() }
+            }
+            YBZCard(padding: YBZSpace.s5) {
                 CardTitle(Voice.displaySettings).padding(.bottom, YBZSpace.s2)
                 Text(Voice.displaySettingsNote)
                     .font(YBZType.body).foregroundStyle(c.textMuted)

@@ -48,8 +48,8 @@ enum Voice {
     }
     static var screenRecording: String { L("Screen Recording", "Gravação de Tela") }
     static var screenRecordingDetail: String {
-        L("Paints each screen onto your monitor. Nothing leaves this Mac.",
-          "Pinta cada monitor na sua tela. Nada sai deste Mac.")
+        L("Splits records only its own virtual screens, to show them on your monitor. No picture is saved or sent. macOS shows a recording indicator while split; join and it's gone.",
+          "O Splits grava só os próprios monitores virtuais, para mostrá-los no seu monitor. Nenhuma imagem é salva nem enviada. O macOS mostra um indicador de gravação enquanto está dividido; junte e ele some.")
     }
     static var notInList: String {
         L("Not in the list? Drag Splits.app in, or use the + button.",
@@ -128,6 +128,31 @@ enum Voice {
         L("Joins everything at once, even if the pointer wanders off.",
           "Junta tudo de uma vez, mesmo se o cursor sumir.")
     }
+    static var recordingTitle: String { L("About the recording indicator", "Sobre o indicador de gravação") }
+    static var recordingWhy: String {
+        L("macOS doesn't draw virtual screens anywhere, so Splits records each one and plays it back on your monitor. That's the whole trick, and it's why macOS shows its recording indicator.",
+          "O macOS não desenha monitores virtuais em lugar nenhum, então o Splits grava cada um e o reproduz no seu monitor. É todo o truque, e é por isso que o macOS mostra o indicador de gravação.")
+    }
+    static var recordingWhat: String {
+        L("Only Splits' own virtual screens. Never your other displays, never audio.",
+          "Só os monitores virtuais do Splits. Nunca seus outros monitores, nunca áudio.")
+    }
+    static var recordingNot: String {
+        L("No saved images, no network. Splits has no network code at all, and each frame goes straight to your monitor and is gone.",
+          "Nenhuma imagem salva, nenhuma rede. O Splits não tem nenhum código de rede, e cada quadro vai direto para o seu monitor e some.")
+    }
+    static var recordingWhen: String {
+        L("Only while a monitor is split. Join and the indicator goes with it.",
+          "Só enquanto um monitor está dividido. Junte e o indicador vai junto.")
+    }
+    static var recordingPrompt: String {
+        L("Now and then macOS asks if Splits may keep recording. Choose Allow, or the screens go dark.",
+          "De vez em quando o macOS pergunta se o Splits pode continuar gravando. Escolha Permitir, ou os monitores apagam.")
+    }
+    static var recordingWhatLabel: String { L("What's captured", "O que é capturado") }
+    static var recordingNotLabel: String { L("What isn't", "O que não é") }
+    static var recordingWhenLabel: String { L("When it shows", "Quando aparece") }
+    static var recordingPromptLabel: String { L("The occasional prompt", "O aviso ocasional") }
     static var displaySettings: String { L("Display Settings", "Ajustes de Tela") }
     static var displaySettingsNote: String {
         L("macOS can't split a real monitor, so it stays listed in System Settings → Displays. It's the canvas the screens are painted on. Splits keeps every window and the pointer off it.",
