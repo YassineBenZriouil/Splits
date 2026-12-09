@@ -15,15 +15,29 @@ func L(_ en: String, _ pt: String) -> String { isPortuguese ? pt : en }
 @main
 struct SplitsApp: App {
     @StateObject private var split = Splitter()
+    @ObservedObject private var log = LogStore.shared
 
     init() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if !Permissions.allGranted { Onboarding.show() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            if !Permissions.allGranted {
+                SplitsLog.warning(.permissions, "Permissions missing at launch: showing onboarding",
+                                  "accessibility \(Permissions.accessibility), screen recording \(Permissions.screenRecording)")
+                Onboarding.show()
+            }
+        }
     }
 
     var body: some Scene {
         MenuBarExtra {
             Text(split.status)
             if let e = split.error { Text(Voice.menuError(e)) }
+            if log.unseenErrors > 0 {
+                Button(Voice.somethingWentWrong) {
+                    LogPane.copy(SplitsLog.report(problemsOnly: true))
+                    SplitsLog.markSeen()
+                }
+                Button(Voice.openLog) { SettingsWindow.show(splitter: split, pane: .log) }
+            }
             Divider()
             Section(Voice.screensToSplit) {
                 ForEach(split.externals) { d in
@@ -54,7 +68,8 @@ struct SplitsApp: App {
 }
 
 /// One part of a monitor: a virtual display plus the window that shows it over the physical region.
-final class Half: NSObject, SCStreamOutput {
+/// Touched from the main thread and its capture queue only (see each property).
+final class Half: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     /// The physical monitor under this part. Can change when the monitor reconnects (sleep, cable).
     var physicalID: CGDirectDisplayID
     /// Stable key of that monitor, to find it again under a new ID.
@@ -80,6 +95,14 @@ final class Half: NSObject, SCStreamOutput {
     /// The frame on screen, kept alive until the next one replaces it (only touched on the capture queue).
     private var currentFrame: CVPixelBuffer?
     private let captureQueue: DispatchQueue
+    /// Called (from any queue) when macOS stops this part's capture with an error.
+    var onStreamError: (@Sendable (String) -> Void)?
+    /// Capture statistics, only touched on the capture queue.
+    private var captureStart = Date()
+    private var frames = 0
+    /// Set when Splits stops this part itself: a stream error after that is expected, not a problem.
+    private let teardownLock = NSLock()
+    private var tearingDown = false
 
     var virtualID: CGDirectDisplayID { display.displayID }
     var virtualBounds: CGRect { CGDisplayBounds(virtualID) }
@@ -131,13 +154,24 @@ final class Half: NSObject, SCStreamOutput {
         var rate = layout.refreshRate ?? (hz > 0 ? hz : 60)
         settings.modes = modes(rate)
         if !display.applySettings(settings) {   // refresh rate rejected: fall back to 60 Hz
+            SplitsLog.warning(.split, "\(name): \(Int(rate.rounded())) Hz refused by macOS, falling back to 60 Hz")
             rate = 60
             settings.modes = modes(60)
-            display.applySettings(settings)
+            if !display.applySettings(settings) {
+                SplitsLog.error(.split, "\(name): macOS refused the display settings at 60 Hz too",
+                                "\(w)x\(h) pt, sharp text \(hi ? "on" : "off")")
+            }
         }
         refreshRate = rate
         captureQueue = DispatchQueue(label: "splits.capture.\(name)", qos: .userInteractive)
         super.init()
+        SplitsLog.info(.split, "\(name): virtual display #\(display.displayID) created",
+                       "on #\(physicalID) at \(SplitsLog.r(fraction.applying(CGAffineTransform(scaleX: 100, y: 100))))%, "
+                       + "\(w)x\(h) pt, \(Int(rate.rounded())) Hz, sharp text \(hi ? "on" : "off"), "
+                       + "capture \(Int(captureSize.width))x\(Int(captureSize.height)) px")
+        if display.displayID == 0 {
+            SplitsLog.error(.split, "\(name): macOS returned display ID 0 (the virtual display was not created)")
+        }
         let still: [String: CAAction] = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(),
                                          "frame": NSNull(), "hidden": NSNull(), "sublayers": NSNull()]
         layer.actions = still
@@ -150,16 +184,32 @@ final class Half: NSObject, SCStreamOutput {
     func forceNativeMode() {
         let w = Int(pixelSize.width), h = Int(pixelSize.height)
         let opts = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(virtualID, opts) as? [CGDisplayMode] else { return }
+        guard let modes = CGDisplayCopyAllDisplayModes(virtualID, opts) as? [CGDisplayMode] else {
+            SplitsLog.warning(.split, "\(name): no display modes for #\(virtualID)")
+            return
+        }
         let wantedPixels = hiDPI ? w * 2 : w
-        let mode = modes.first { $0.width == w && $0.height == h && $0.pixelWidth == wantedPixels }
-            ?? modes.first { $0.width == w && $0.height == h }   // HiDPI refused: at least the right size
-        guard let mode else { return }
+        let exact = modes.first { $0.width == w && $0.height == h && $0.pixelWidth == wantedPixels }
+        let mode = exact ?? modes.first { $0.width == w && $0.height == h }   // HiDPI refused: at least the right size
+        guard let mode else {
+            SplitsLog.warning(.split, "\(name): no \(w)x\(h) mode offered",
+                              modes.prefix(8).map { "\($0.width)x\($0.height)@\($0.pixelWidth)" }.joined(separator: " "))
+            return
+        }
+        if exact == nil { SplitsLog.warning(.split, "\(name): 2x mode refused, sharp text unavailable", "using \(mode.width)x\(mode.height) at \(mode.pixelWidth) px wide") }
         if let cur = CGDisplayCopyDisplayMode(virtualID), cur.width == mode.width, cur.pixelWidth == mode.pixelWidth { return }
         var cfg: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
+        guard CGBeginDisplayConfiguration(&cfg) == .success else {
+            SplitsLog.warning(.split, "\(name): could not begin a display configuration")
+            return
+        }
         CGConfigureDisplayWithDisplayMode(cfg, virtualID, mode, nil)
-        CGCompleteDisplayConfiguration(cfg, .forSession)
+        let result = CGCompleteDisplayConfiguration(cfg, .forSession)
+        if result == .success {
+            SplitsLog.debug(.split, "\(name): mode set to \(mode.width)x\(mode.height) (\(mode.pixelWidth) px wide)")
+        } else {
+            SplitsLog.warning(.split, "\(name): mode change refused", "CGError \(result.rawValue)")
+        }
     }
 
     /// Creates/repositions the window over the physical half (above that screen's menu bar).
@@ -187,6 +237,7 @@ final class Half: NSObject, SCStreamOutput {
             cursorLayer.zPosition = 10
             layer.addSublayer(cursorLayer)
             window = w
+            SplitsLog.debug(.split, "\(name): overlay window created over \(SplitsLog.r(physical))")
         }
         window?.setFrame(frame, display: true)
         // The video always covers exactly the window. No autoresizing mask: the root layer starts at
@@ -201,14 +252,30 @@ final class Half: NSObject, SCStreamOutput {
 
     func startCapture() async throws {
         // A freshly created display takes a moment to show up in ScreenCaptureKit
+        let t0 = Date()
         var scDisplay: SCDisplay?
+        var tries = 0
         for _ in 0..<30 {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            tries += 1
+            let content: SCShareableContent
+            do {
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            } catch {
+                let ns = error as NSError
+                SplitsLog.error(.capture, "\(name): ScreenCaptureKit refused to list displays",
+                                "\(ns.domain) \(ns.code): \(ns.localizedDescription) · screen recording \(CGPreflightScreenCaptureAccess())")
+                throw error
+            }
             scDisplay = content.displays.first { $0.displayID == virtualID }
             if scDisplay != nil { break }
             try await Task.sleep(for: .milliseconds(200))
         }
-        guard let scDisplay else { throw SplitsError(Voice.virtualDisplayMissing) }
+        guard let scDisplay else {
+            SplitsLog.error(.capture, "\(name): virtual display #\(virtualID) never showed up in ScreenCaptureKit",
+                            "\(tries) tries over \(SplitsLog.ms(since: t0)) ms")
+            throw SplitsError(Voice.virtualDisplayMissing)
+        }
+        SplitsLog.debug(.capture, "\(name): found in ScreenCaptureKit", "\(tries) tries, \(SplitsLog.ms(since: t0)) ms")
 
         let cfg = SCStreamConfiguration()
         cfg.width = Int(captureSize.width)
@@ -219,10 +286,34 @@ final class Half: NSObject, SCStreamOutput {
         cfg.queueDepth = 6
         cfg.capturesAudio = false
         cfg.scalesToFit = false
-        let s = SCStream(filter: SCContentFilter(display: scDisplay, excludingWindows: []), configuration: cfg, delegate: nil)
-        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-        try await s.startCapture()
+        let s = SCStream(filter: SCContentFilter(display: scDisplay, excludingWindows: []), configuration: cfg, delegate: self)
+        let started = Date()
+        captureQueue.async { self.captureStart = started; self.frames = 0 }
+        do {
+            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+            try await s.startCapture()
+        } catch {
+            let ns = error as NSError
+            SplitsLog.error(.capture, "\(name): capture did not start",
+                            "\(ns.domain) \(ns.code): \(ns.localizedDescription) · screen recording \(CGPreflightScreenCaptureAccess())")
+            throw error
+        }
         stream = s
+        SplitsLog.info(.capture, "\(name): capture started", "\(cfg.width)x\(cfg.height) px at \(Int(refreshRate.rounded())) fps max, \(SplitsLog.ms(since: started)) ms")
+    }
+
+    /// macOS stopped the stream (permission revoked, display gone, system error).
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let ns = error as NSError
+        teardownLock.lock()
+        let expected = tearingDown
+        teardownLock.unlock()
+        if expected {
+            SplitsLog.debug(.capture, "\(name): capture ended while being removed", "\(ns.domain) \(ns.code)")
+            return
+        }
+        SplitsLog.error(.capture, "\(name): macOS stopped the capture", "\(ns.domain) \(ns.code): \(ns.localizedDescription)")
+        onStreamError?(ns.localizedDescription)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -238,6 +329,11 @@ final class Half: NSObject, SCStreamOutput {
         videoLayer.contents = surface
         CATransaction.commit()
         currentFrame = pb   // keeps the surface alive while it is on screen
+        frames += 1
+        if frames == 1 {
+            SplitsLog.info(.capture, "\(name): first frame", "\(SplitsLog.ms(since: captureStart)) ms after start, "
+                           + "\(CVPixelBufferGetWidth(pb))x\(CVPixelBufferGetHeight(pb)) px")
+        }
     }
 
     /// Draws the cursor at v (global coordinates on the virtual display), or hides it when nil.
@@ -259,9 +355,20 @@ final class Half: NSObject, SCStreamOutput {
     }
 
     func teardown() {
-        stream?.stopCapture { _ in }
+        teardownLock.lock()
+        tearingDown = true
+        teardownLock.unlock()
+        let name = name
+        stream?.stopCapture { error in
+            if let error { SplitsLog.warning(.capture, "\(name): stopping the capture failed", error.localizedDescription) }
+        }
         window?.orderOut(nil)
-        captureQueue.async { self.currentFrame = nil }
+        captureQueue.async {
+            self.currentFrame = nil
+            let secs = Date().timeIntervalSince(self.captureStart)
+            let fps = secs > 0 ? Double(self.frames) / secs : 0
+            SplitsLog.info(.capture, "\(name): torn down", "\(self.frames) frames in \(Int(secs)) s (\(String(format: "%.1f", fps)) fps average)")
+        }
     }
 }
 
@@ -300,7 +407,10 @@ final class Splitter: ObservableObject {
     var selected: Set<CGDirectDisplayID> { Set(externals.filter { selectedKeys.contains($0.key) }.map(\.id)) }
     /// Split selected monitors at launch and whenever one is plugged in.
     @Published var autoSplit = UserDefaults.standard.object(forKey: Splitter.autoDefaultsKey) as? Bool ?? true {
-        didSet { UserDefaults.standard.set(autoSplit, forKey: Self.autoDefaultsKey) }
+        didSet {
+            UserDefaults.standard.set(autoSplit, forKey: Self.autoDefaultsKey)
+            if autoSplit != oldValue { SplitsLog.info(.settings, "Split automatically: \(autoSplit ? "on" : "off")") }
+        }
     }
     @Published var openAtLogin = SMAppService.mainApp.status == .enabled
 
@@ -334,31 +444,67 @@ final class Splitter: ObservableObject {
     private var missingSince: Date?
     /// How long a missing split monitor is waited for before its parts are removed.
     nonisolated static let reconnectGrace: TimeInterval = 120
+    /// Sweeper statistics since the split started (logged every minute and on join).
+    private var sweepStats = (runs: 0, busy: 0, moved: 0, failed: 0, since: Date())
+    /// Why the last display check stopped early ("busy", "away", "noDisplay", "permissions"), so a
+    /// check that keeps retrying logs once per state instead of every few seconds.
+    private var waitingFor: String?
+
+    private func logWait(_ state: String, _ message: String, _ details: String? = nil, level: LogLevel = .debug) {
+        guard waitingFor != state else { return }
+        waitingFor = state
+        switch level {
+        case .debug: SplitsLog.debug(.display, message, details)
+        case .info: SplitsLog.info(.display, message, details)
+        case .warning: SplitsLog.warning(.display, message, details)
+        case .error: SplitsLog.error(.display, message, details)
+        }
+    }
 
     init() {
+        let info = Bundle.main.infoDictionary
+        SplitsLog.info(.app, "Splits \(info?["CFBundleShortVersionString"] as? String ?? "?") started",
+                       "\(ProcessInfo.processInfo.operatingSystemVersionString), pid \(ProcessInfo.processInfo.processIdentifier)")
+        SplitsLog.info(.permissions, "Accessibility \(Permissions.accessibility ? "granted" : "missing"), "
+                       + "Screen Recording \(Permissions.screenRecording ? "granted" : "missing")")
         migrateLegacyKeys()
         // Permanent watchers (separate from the split-time screenObserver): plug, unplug, wake.
         let screens = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            SplitsLog.debug(.display, "Display configuration changed", "\(Splitter.onlineDisplays().count) physical online")
             Task { @MainActor in self?.scheduleCheck() }
         }
         let wake = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            SplitsLog.info(.display, "Mac woke from sleep")
             Task { @MainActor in self?.scheduleCheck() }
         }
         // Quit by the system (logout, restart, `kill`): join at once so no window is left on a part.
         let terminate = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.active == true { self?.stop() } }
+            MainActor.assumeIsolated {
+                SplitsLog.info(.app, "Splits is quitting", self?.active == true ? "split: joining at once" : "joined")
+                if self?.active == true { self?.stop(reason: "quit") }
+                SplitsLog.flush()
+            }
         }
         // Screens asleep or the session locked: the window server reports no active displays and
         // external monitors may drop offline for a moment. Nothing is torn down meanwhile; the
         // displays are looked at again once the screens are back.
         let ws = NSWorkspace.shared.notificationCenter
         let dist = DistributedNotificationCenter.default()
-        let pause: @Sendable (Notification) -> Void = { [weak self] _ in Task { @MainActor in self?.screensAway = true } }
-        let resume: @Sendable (Notification) -> Void = { [weak self] _ in
+        let pause: @Sendable (Notification) -> Void = { [weak self] n in
+            let what = n.name == NSWorkspace.screensDidSleepNotification ? "Screens asleep" : "Screen locked"
             Task { @MainActor in
+                SplitsLog.info(.display, "\(what): display changes ignored until they're back",
+                               self?.active == true ? "split, \(self?.halves.count ?? 0) parts kept" : "joined")
+                self?.screensAway = true
+            }
+        }
+        let resume: @Sendable (Notification) -> Void = { [weak self] n in
+            let what = n.name == NSWorkspace.screensDidWakeNotification ? "Screens awake" : "Screen unlocked"
+            Task { @MainActor in
+                SplitsLog.info(.display, "\(what): checking displays in 3 s")
                 self?.screensAway = false
                 self?.scheduleCheck(after: 3)
             }
@@ -372,8 +518,13 @@ final class Splitter: ObservableObject {
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)   // handled below, on the main queue
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            let label = sig == SIGTERM ? "SIGTERM" : sig == SIGINT ? "SIGINT" : "SIGHUP"
             src.setEventHandler { [weak self] in
-                MainActor.assumeIsolated { if self?.active == true { self?.stop() } }
+                MainActor.assumeIsolated {
+                    SplitsLog.warning(.app, "Received \(label): \(self?.active == true ? "joining at once and exiting" : "exiting")")
+                    if self?.active == true { self?.stop(reason: label) }
+                }
+                SplitsLog.flush()
                 exit(0)
             }
             src.resume()
@@ -382,48 +533,67 @@ final class Splitter: ObservableObject {
         // The last run ended while split (crash, force quit): its windows are put back on the
         // physical monitors before anything else happens (see checkDisplays).
         needsRecovery = SplitSession.wasActive
+        if needsRecovery {
+            SplitsLog.warning(.session, "The last run ended while split (crash or force quit)",
+                              "\(SplitSession.load().count) saved windows to put back")
+        }
+        SplitsLog.info(.app, "Split automatically \(autoSplit ? "on" : "off"), \(selectedKeys.count) monitors chosen",
+                       "externals: " + (externals.isEmpty ? "none" : externals.map { "\($0.name) [\($0.key)]" }.joined(separator: ", ")))
+        SplitsLog.context = { [weak self] in self?.diagnostics() ?? [] }
         // First check at launch: lastSeen is empty, so every connected selected monitor counts as new.
         scheduleCheck(after: 2)
     }
 
-    func toggle() { active ? join() : start() }
+    func toggle() {
+        SplitsLog.info(active ? .join : .split, active ? "Join requested" : "Split requested")
+        active ? join() : start()
+    }
 
     /// Joins everything the careful way: full-screen windows on the parts leave full screen first,
     /// then every window lands in the matching region of its physical monitor, and only then do the
     /// parts disappear. (⌃⌥⌘J uses `stop()` directly: immediate, best effort.)
     func join(then done: (() -> Void)? = nil) {
         guard active, !busy else { if !active { done?() }; return }
-        run {
+        run(.join) {
+            let t0 = Date()
+            SplitsLog.info(.join, "Joining \(self.halves.count) parts")
             self.windowSweeper?.invalidate()   // it would move the windows straight back
             self.windowSweeper = nil
             await WindowMover.moveAsync(self.halves.map { ($0.virtualBounds, $0.physical) }, joining: true)
             let full = WindowMover.takeFullScreenToRestore()
-            self.stop(moveWindows: false)
+            self.stop(moveWindows: false, reason: "join")
             if !full.isEmpty {
                 try await Task.sleep(for: .milliseconds(1500))   // let the parts disappear first
                 WindowMover.enterFullScreen(full)
             }
+            SplitsLog.info(.join, "Joined", "\(SplitsLog.ms(since: t0)) ms")
             done?()
         }
     }
 
     /// Quit from the menu: join first so no window is left on a part that is about to vanish.
     func quit() {
+        SplitsLog.info(.app, "Quit requested", active ? "joining first" : "joined")
         if active && !busy { join { NSApp.terminate(nil) } } else { stop(); NSApp.terminate(nil) }
     }
 
     /// Selects/deselects a display; while split is on, splits or joins only that display.
     func setSelected(_ id: CGDirectDisplayID, _ on: Bool) {
-        guard let key = externals.first(where: { $0.id == id })?.key else { return }
+        guard let key = externals.first(where: { $0.id == id })?.key else {
+            SplitsLog.warning(.settings, "Selection change for display #\(id), which is no longer connected")
+            return
+        }
+        SplitsLog.info(.settings, "\(on ? "Chose" : "Unchose") \(externals.first { $0.id == id }?.name ?? "?") to split", key)
         if on { selectedKeys.insert(key) } else { selectedKeys.remove(key) }
         UserDefaults.standard.set(Array(selectedKeys), forKey: Self.selectedDefaultsKey)
         guard active else { return }
-        if on { run { try await self.add([id]) } } else { run { try await self.remove(id) } }
+        if on { run { try await self.add([id]) } } else { run(.join) { try await self.remove(id) } }
     }
 
     /// Same as `setSelected(_:_:)`, by stable key (for the settings window).
     func setSelected(key: String, _ on: Bool) {
         if let id = externals.first(where: { $0.key == key })?.id { setSelected(id, on); return }
+        SplitsLog.info(.settings, "\(on ? "Chose" : "Unchose") a disconnected monitor to split", key)
         if on { selectedKeys.insert(key) } else { selectedKeys.remove(key) }   // not connected: just remember
         UserDefaults.standard.set(Array(selectedKeys), forKey: Self.selectedDefaultsKey)
     }
@@ -445,19 +615,26 @@ final class Splitter: ObservableObject {
         let old = self.layout(for: key)
         LayoutStore.save(new, for: key)
         layoutVersion += 1
+        if new != old { SplitsLog.info(.layout, "Layout saved for \(key)", new.logSummary) }
         guard new != old, let id = externals.first(where: { $0.key == key })?.id,
               halves.contains(where: { $0.physicalID == id }) else { return }
-        run { try await self.replace(id) }
+        SplitsLog.info(.layout, "Re-splitting #\(id) with the new layout")
+        run(.layout) { try await self.replace(id) }
     }
 
     func setOpenAtLogin(_ on: Bool) {
         error = nil
+        SplitsLog.info(.settings, "Open at login: \(on ? "on" : "off")")
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
         } catch {
+            let ns = error as NSError
+            SplitsLog.error(.settings, "Open at login could not be \(on ? "turned on" : "turned off")",
+                            "\(ns.domain) \(ns.code): \(ns.localizedDescription)")
             self.error = error.localizedDescription
         }
         if on && SMAppService.mainApp.status == .requiresApproval {
+            SplitsLog.warning(.settings, "Open at login needs approval in System Settings → General → Login Items")
             error = Voice.loginItemNeedsApproval
         }
         openAtLogin = SMAppService.mainApp.status == .enabled
@@ -473,13 +650,24 @@ final class Splitter: ObservableObject {
 
     /// Handles unplugged monitors (drop their halves) and newly plugged selected ones (split them).
     private func checkDisplays() {
-        if busy { scheduleCheck(); return }   // a split/join is running: look again when it is done
-        if screensAway { return }             // looked at again when the screens are back
+        if busy {   // a split/join is running: look again when it is done
+            logWait("busy", "Display check postponed: a split or join is running")
+            scheduleCheck(); return
+        }
+        if screensAway {   // looked at again when the screens are back
+            logWait("away", "Display check skipped: screens asleep or locked")
+            return
+        }
         // No active display at all: the screens are off or the session is not on the console
         // (sleep, lock, fast user switching). Not an unplug: wait.
         var activeCount: UInt32 = 0
         CGGetActiveDisplayList(0, nil, &activeCount)
-        if activeCount == 0 { scheduleCheck(after: 3); return }
+        if activeCount == 0 {
+            logWait("noDisplay", "No active display (screens off or session away): checking every 3 s")
+            scheduleCheck(after: 3); return
+        }
+        if waitingFor == "noDisplay" { SplitsLog.debug(.display, "Displays active again") }
+        if waitingFor != "permissions" { waitingFor = nil }
         refreshExternals()
         openAtLogin = SMAppService.mainApp.status == .enabled
 
@@ -490,38 +678,48 @@ final class Splitter: ObservableObject {
         var rebound = false
         for h in halves where !online.contains(h.physicalID) {
             guard let id = online.first(where: { Self.displayKey($0) == h.physicalKey }) else { continue }
+            SplitsLog.info(.display, "\(h.name): monitor came back as #\(id) (was #\(h.physicalID))", h.physicalKey)
             if let o = originalOrigins.removeValue(forKey: h.physicalID) { originalOrigins[id] = o }
             h.physicalID = id
             rebound = true
         }
         if rebound {
             halves.forEach { $0.placeWindow() }
-            try? restartRouter()
+            do { try restartRouter() } catch { SplitsLog.error(.mouse, "Pointer routing failed after a rebind", error.localizedDescription) }
         }
         let gone = Set(halves.map(\.physicalID)).subtracting(online)
         if !gone.isEmpty {
             // Monitors in standby disconnect and can take a while to come back after a wake. Keep the
             // parts (and the windows on them) for a grace period before treating it as an unplug.
             let since = missingSince ?? Date()
+            if missingSince == nil {
+                SplitsLog.warning(.display, "Split monitor offline: waiting up to \(Int(Self.reconnectGrace)) s for it to come back",
+                                  gone.map { id in "#\(id) " + (halves.first { $0.physicalID == id }?.physicalKey ?? "?") }.joined(separator: ", "))
+            }
             missingSince = since
             if Date().timeIntervalSince(since) < Self.reconnectGrace {
                 scheduleCheck(after: 5)
                 return
             }
             missingSince = nil
+            SplitsLog.warning(.display, "Split monitor still offline after \(Int(Self.reconnectGrace)) s: treating it as unplugged",
+                              gone.map { "#\($0)" }.joined(separator: ", "))
             dropDisconnected(gone)
             scheduleCheck()   // plugged-in monitors are handled on the next pass
             return
         }
-        if missingSince != nil {   // it came back: make sure the parts sit right over it
+        if let since = missingSince {   // it came back: make sure the parts sit right over it
+            SplitsLog.info(.display, "Split monitor back after \(SplitsLog.ms(since: since)) ms: parts kept")
             missingSince = nil
             halves.forEach { $0.placeWindow() }
-            try? restartRouter()
+            do { try restartRouter() } catch { SplitsLog.error(.mouse, "Pointer routing failed after a reconnect", error.localizedDescription) }
         }
 
         if needsRecovery && !active && Permissions.accessibility {
             needsRecovery = false
-            WindowMover.recover(SplitSession.load())
+            let saved = SplitSession.load()
+            SplitsLog.info(.session, "Crash recovery: putting \(saved.count) windows back")
+            WindowMover.recover(saved)
             SplitSession.clear()
         }
 
@@ -529,17 +727,37 @@ final class Splitter: ObservableObject {
         // Permissions can read as missing for a moment after launch (or until they are granted):
         // keep the monitors as "not seen yet" and look again, so the automatic split still happens.
         if autoSplit && !Permissions.allGranted {
+            logWait("permissions", "Auto-split waiting for permissions: checking every 3 s",
+                    "accessibility \(Permissions.accessibility), screen recording \(Permissions.screenRecording)", level: .info)
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.scheduleCheck() }
             return
         }
+        if waitingFor == "permissions" {
+            waitingFor = nil
+            SplitsLog.info(.permissions, "Permissions granted: auto-split can go ahead")
+        }
         let appeared = connected.subtracting(lastSeen)
+        let left = lastSeen.subtracting(connected)
         lastSeen = connected
-        guard autoSplit else { return }
+        if !appeared.isEmpty || !left.isEmpty {
+            SplitsLog.info(.display, "Monitors: \(appeared.count) new, \(left.count) gone",
+                           (appeared.map { "+\($0)" } + left.map { "-\($0)" }).sorted().joined(separator: " "))
+        }
+        guard autoSplit else {
+            if !appeared.isEmpty { SplitsLog.info(.split, "Auto-split skipped: Split automatically is off") }
+            return
+        }
         let ids = externals
             .filter { appeared.contains($0.key) && selectedKeys.contains($0.key) }
             .map(\.id)
             .filter { id in !halves.contains { $0.physicalID == id } }
+        let notChosen = appeared.filter { !selectedKeys.contains($0) }
+        if !notChosen.isEmpty {
+            SplitsLog.info(.split, "Auto-split skipped for monitors not chosen to split", notChosen.sorted().joined(separator: ", "))
+        }
         guard !ids.isEmpty else { return }
+        SplitsLog.info(.split, "Auto-split: \(ids.count) chosen monitor\(ids.count == 1 ? "" : "s") appeared",
+                       ids.map { "#\($0)" }.joined(separator: ", "))
         if active {
             for id in ids { originalOrigins[id] = CGDisplayBounds(id).origin }
             run { try await self.add(ids) }
@@ -554,11 +772,12 @@ final class Splitter: ObservableObject {
         router?.stop()
         router = nil
         let dropped = halves.filter { gone.contains($0.physicalID) }
+        SplitsLog.info(.display, "Removing \(dropped.count) parts of an unplugged monitor", dropped.map(\.name).joined(separator: ", "))
         dropped.forEach { $0.teardown() }
         halves.removeAll { gone.contains($0.physicalID) }
         gone.forEach { originalOrigins.removeValue(forKey: $0) }
-        if halves.isEmpty { stop(moveWindows: false); return }
-        run {
+        if halves.isEmpty { stop(moveWindows: false, reason: "monitor unplugged"); return }
+        run(.display) {
             try await Task.sleep(for: .milliseconds(1500))
             self.restoreArrangement(self.originalOrigins)
             try await Task.sleep(for: .milliseconds(500))
@@ -570,10 +789,15 @@ final class Splitter: ObservableObject {
     /// Splits the selected connected displays, or only `only` when given (automatic split).
     func start(_ only: [CGDirectDisplayID]? = nil) {
         error = nil
-        guard Permissions.allGranted else { Onboarding.show(); return }
+        guard Permissions.allGranted else {
+            SplitsLog.warning(.permissions, "Split refused: permissions missing",
+                              "accessibility \(Permissions.accessibility), screen recording \(Permissions.screenRecording)")
+            Onboarding.show(); return
+        }
         // Original position of the physical displays: macOS pushes them around when virtual ones appear
         originalOrigins = Dictionary(uniqueKeysWithValues: Self.physicalDisplays().map { ($0, CGDisplayBounds($0).origin) })
         active = true
+        sweepStats = (0, 0, 0, 0, Date())
         SplitSession.markActive()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -584,7 +808,17 @@ final class Splitter: ObservableObject {
         windowSweeper = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.busy, !self.halves.isEmpty else { return }
-                WindowMover.sweep(self.halves.map { ($0.physical, $0.virtualBounds) })
+                let t = Date()
+                let r = WindowMover.sweep(self.halves.map { ($0.physical, $0.virtualBounds) })
+                self.sweepStats.runs += 1
+                if r.apps > 0 { self.sweepStats.busy += 1 }
+                self.sweepStats.moved += r.moved
+                self.sweepStats.failed += r.failed
+                if r.moved > 0 {
+                    SplitsLog.info(.window, "Sweeper moved \(r.moved) window\(r.moved == 1 ? "" : "s") off the covered monitor",
+                                   "\(r.apps) apps checked, \(SplitsLog.ms(since: t)) ms")
+                }
+                if self.sweepStats.runs % 60 == 0 { self.logSweepStats() }
                 self.sessionTick += 1
                 if self.sessionTick % 5 == 0 { self.saveSession() }
             }
@@ -592,17 +826,24 @@ final class Splitter: ObservableObject {
         let selectedNow = selected
         let ids: [CGDirectDisplayID] = only
             ?? Self.physicalDisplays().filter { CGDisplayIsBuiltin($0) == 0 && selectedNow.contains($0) }
+        SplitsLog.info(.split, "Splitting \(ids.count) monitor\(ids.count == 1 ? "" : "s")", only == nil ? "chosen monitors" : "automatic")
         run { try await self.add(ids) }
     }
 
     /// Runs one change at a time, showing progress and undoing everything on failure.
-    private func run(_ work: @escaping () async throws -> Void) {
+    private func run(_ category: LogCategory = .split, _ work: @escaping () async throws -> Void) {
         busy = true
         status = Voice.adjusting
         Task {
-            do { try await work() } catch { self.stop(); self.error = error.localizedDescription }
+            do { try await work() } catch {
+                let ns = error as NSError
+                SplitsLog.error(category, "Failed: \(error.localizedDescription). Joined everything to stay safe",
+                                "\(ns.domain) \(ns.code), \(self.halves.count) parts at the time")
+                self.stop(reason: "error")
+                self.error = error.localizedDescription
+            }
             busy = false
-            if active && halves.isEmpty { self.stop(moveWindows: false) }   // nothing left split
+            if active && halves.isEmpty { self.stop(moveWindows: false, reason: "nothing left split") }   // nothing left split
             if active { status = Voice.split(halves.count) }
         }
     }
@@ -612,7 +853,12 @@ final class Splitter: ObservableObject {
     private func add(_ ids: [CGDirectDisplayID]) async throws {
         let ids = ids.filter { id in !halves.contains { $0.physicalID == id } }
         guard !ids.isEmpty else { return }
+        let t0 = Date()
         let plans = ids.map { ($0, self.layout(for: Self.displayKey($0))) }
+        for (id, l) in plans {
+            let b = CGDisplayBounds(id)
+            SplitsLog.info(.split, "Splitting #\(id) (\(Int(b.width))x\(Int(b.height)) pt)", "\(Self.displayKey(id)) · \(l.logSummary)")
+        }
         // Each part's region on its physical monitor, in the order the parts are created below
         // (same rectangle as Half.physical).
         let sources = plans.flatMap { id, layout -> [CGRect] in
@@ -626,6 +872,8 @@ final class Splitter: ObservableObject {
         // displays appear. Full-screen windows leave full screen first and will fill their part.
         await WindowMover.leaveFullScreen(on: sources)
         let snaps = WindowMover.snapshot(sources)
+        SplitsLog.info(.window, "\(snaps.count) window\(snaps.count == 1 ? "" : "s") recorded before the split",
+                       "\(snaps.filter(\.fill).count) filling their region")
 
         var added: [Half] = []
         var used = Set(halves.map(\.name))
@@ -635,7 +883,15 @@ final class Splitter: ObservableObject {
                 added.append(Half(physicalID: id, fraction: part.fraction, points: part.points, name: name, layout: layout))
             }
         }
-        guard !added.isEmpty else { return }
+        guard !added.isEmpty else {
+            SplitsLog.warning(.split, "No parts to create")
+            return
+        }
+        for h in added {
+            h.onStreamError = { [weak self] message in
+                Task { @MainActor in self?.error = Voice.captureStopped(message) }
+            }
+        }
         halves += added
         try await Task.sleep(for: .milliseconds(1500))   // let macOS finish rearranging
         added.forEach { $0.forceNativeMode() }
@@ -646,7 +902,13 @@ final class Splitter: ObservableObject {
         try restartRouter()
         // Windows: physical regions -> parts, same place and size. The sweeper retries stubborn ones.
         let destinations = added.map(\.virtualBounds)
-        WindowMover.apply(snaps, to: destinations)
+        for (h, d) in zip(added, destinations) {
+            SplitsLog.debug(.split, "\(h.name): shown over \(SplitsLog.r(h.physical)), virtual at \(SplitsLog.r(d))")
+            if d.isEmpty { SplitsLog.warning(.split, "\(h.name): virtual display has no bounds (#\(h.virtualID))") }
+        }
+        let moved = WindowMover.apply(snaps, to: destinations)
+        SplitsLog.info(.window, "Windows into the parts: \(moved.moved) moved, \(moved.failed) not yet",
+                       moved.failed > 0 ? "the sweeper retries every second" : nil)
         WindowMover.moveOwn(Array(zip(sources, destinations)))
         saveSession()
         identify()
@@ -656,6 +918,7 @@ final class Splitter: ObservableObject {
             try await Task.sleep(for: .milliseconds(800))
             WindowMover.enterFullScreen(full)
         }
+        SplitsLog.info(.split, "Split done: \(added.count) new parts, \(halves.count) in total", "\(SplitsLog.ms(since: t0)) ms")
     }
 
     /// Crash recovery: where every window on a part would land on its physical monitor if Splits
@@ -669,8 +932,10 @@ final class Splitter: ObservableObject {
         let signature = WindowMover.cgSignature(on: regions)
         guard signature != savedSignature else { return }
         savedSignature = signature
-        SplitSession.save(WindowMover.sessionEntries(halves.map { ($0.virtualBounds, $0.physical) },
-                                                     only: WindowMover.pids(on: regions)))
+        let entries = WindowMover.sessionEntries(halves.map { ($0.virtualBounds, $0.physical) },
+                                                 only: WindowMover.pids(on: regions))
+        SplitSession.save(entries)
+        SplitsLog.debug(.session, "Recovery session saved", "\(entries.count) windows")
     }
 
     /// "Splits 1", "Splits 2"…: the lowest number not in use.
@@ -686,6 +951,7 @@ final class Splitter: ObservableObject {
     private func replace(_ id: CGDirectDisplayID) async throws {
         let gone = halves.filter { $0.physicalID == id }
         guard !gone.isEmpty else { return }
+        SplitsLog.info(.layout, "Re-split #\(id): joining its \(gone.count) parts first")
         router?.stop()
         router = nil
         await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) }, joining: true)   // windows: old parts -> physical display
@@ -699,12 +965,14 @@ final class Splitter: ObservableObject {
     private func remove(_ id: CGDirectDisplayID) async throws {
         let gone = halves.filter { $0.physicalID == id }
         guard !gone.isEmpty else { return }
+        let t0 = Date()
+        SplitsLog.info(.join, "Joining #\(id) only (\(gone.count) parts)")
         await WindowMover.moveAsync(gone.map { ($0.virtualBounds, $0.physical) }, joining: true)   // windows: parts -> physical display
         let full = WindowMover.takeFullScreenToRestore()
         gone.forEach { $0.teardown() }
         halves.removeAll { $0.physicalID == id }
         if halves.isEmpty {
-            stop(moveWindows: false)
+            stop(moveWindows: false, reason: "last monitor joined")
             try await Task.sleep(for: .milliseconds(1500))
             WindowMover.enterFullScreen(full)
             return
@@ -716,12 +984,21 @@ final class Splitter: ObservableObject {
         try restartRouter()
         WindowMover.enterFullScreen(full)
         saveSession()
+        SplitsLog.info(.join, "Joined #\(id), \(halves.count) parts still split", "\(SplitsLog.ms(since: t0)) ms")
     }
 
     private func restartRouter() throws {
         router?.stop()
-        let r = MouseRouter(halves: halves, onPanic: { [weak self] in Task { @MainActor in self?.stop() } })
-        guard r.start() else { throw SplitsError(Voice.mouseUnavailable) }
+        let r = MouseRouter(halves: halves, onPanic: { [weak self] in
+            SplitsLog.warning(.mouse, "⌃⌥⌘J pressed: emergency join")
+            Task { @MainActor in self?.stop(reason: "⌃⌥⌘J") }
+        })
+        guard r.start() else {
+            SplitsLog.error(.mouse, "Could not take the pointer (event tap refused)",
+                            "accessibility \(Permissions.accessibility)")
+            throw SplitsError(Voice.mouseUnavailable)
+        }
+        SplitsLog.debug(.mouse, "Pointer routing on for \(halves.count) parts")
         router = r
     }
 
@@ -756,7 +1033,10 @@ final class Splitter: ObservableObject {
     /// side), so dragging windows between halves follows what you see.
     private func restoreArrangement(_ origins: [CGDirectDisplayID: CGPoint]) {
         var cfg: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
+        guard CGBeginDisplayConfiguration(&cfg) == .success else {
+            SplitsLog.warning(.display, "Arrangement: could not begin a display configuration")
+            return
+        }
         for (id, o) in origins { CGConfigureDisplayOrigin(cfg, id, Int32(o.x), Int32(o.y)) }
         // Where each half sits on the restored physical layout
         let rects = halves.map { h -> CGRect in
@@ -771,13 +1051,24 @@ final class Splitter: ObservableObject {
         for (h, r) in zip(halves, rects) {
             CGConfigureDisplayOrigin(cfg, h.virtualID, Int32(r.minX + dx), Int32(r.minY))
         }
-        CGCompleteDisplayConfiguration(cfg, .forSession)
+        let result = CGCompleteDisplayConfiguration(cfg, .forSession)
+        if result == .success {
+            SplitsLog.debug(.display, "Arrangement restored: \(origins.count) physical, \(halves.count) parts parked to the right",
+                            origins.map { "#\($0.key) at \(Int($0.value.x)),\(Int($0.value.y))" }.sorted().joined(separator: ", "))
+        } else {
+            SplitsLog.warning(.display, "Arrangement refused by macOS", "CGError \(result.rawValue)")
+        }
     }
 
     /// Joins everything at once. Windows are moved best effort without waiting for full-screen
     /// animations (emergency ⌃⌥⌘J, errors); `join()` is the careful path. `moveWindows: false` when
     /// the windows were already moved or the monitor was unplugged (no physical place to go).
-    func stop(moveWindows: Bool = true) {
+    func stop(moveWindows: Bool = true, reason: String = "join") {
+        if active || !halves.isEmpty {
+            SplitsLog.info(.join, "Joining at once (\(reason))",
+                           "\(halves.count) parts, " + (moveWindows ? "windows moved best effort" : "windows already moved or monitor gone"))
+            if sweepStats.runs > 0 { logSweepStats() }
+        }
         windowSweeper?.invalidate()
         windowSweeper = nil
         router?.stop()
@@ -791,6 +1082,38 @@ final class Splitter: ObservableObject {
         SplitSession.clear()   // joined cleanly: nothing to recover at the next launch
         active = false
         status = Voice.joined
+    }
+
+    private func logSweepStats() {
+        let s = sweepStats
+        SplitsLog.debug(.window, "Sweeper: \(s.runs) runs, \(s.busy) with windows to check, \(s.moved) moved, \(s.failed) failed",
+                        "since \(Int(Date().timeIntervalSince(s.since))) s")
+    }
+
+    /// Engine state for the report header (copied log).
+    func diagnostics() -> [String] {
+        var out: [String] = []
+        out.append("Permissions: accessibility \(Permissions.accessibility ? "yes" : "no"), screen recording \(Permissions.screenRecording ? "yes" : "no")")
+        out.append("Split automatically: \(autoSplit ? "on" : "off") · open at login: \(openAtLogin ? "on" : "off")")
+        out.append("State: \(active ? "split" : "joined")\(busy ? ", busy" : "")\(screensAway ? ", screens away" : "")"
+                   + (missingSince.map { ", monitor missing for \(Int(Date().timeIntervalSince($0))) s" } ?? "")
+                   + (error.map { " · last error: \($0)" } ?? ""))
+        out.append("Chosen to split: " + (selectedKeys.isEmpty ? "none" : selectedKeys.sorted().joined(separator: ", ")))
+        out.append("Layouts:")
+        let keys = Set(externals.map(\.key)).union(LayoutStore.keys).sorted()
+        if keys.isEmpty { out.append("  none") }
+        for k in keys {
+            let connected = externals.contains { $0.key == k }
+            out.append("  \(k)\(connected ? "" : " (not connected)"): \(layout(for: k).logSummary)")
+        }
+        out.append("Parts:")
+        if halves.isEmpty { out.append("  none") }
+        for h in halves {
+            out.append("  \(h.name): #\(h.virtualID) on #\(h.physicalID) · over \(SplitsLog.r(h.physical)) · virtual \(SplitsLog.r(h.virtualBounds))"
+                       + " · \(Int(h.refreshRate.rounded())) Hz · sharp text \(h.hiDPI ? "on" : "off") · capture \(Int(h.captureSize.width))x\(Int(h.captureSize.height)) px"
+                       + (h.stream == nil ? " · NOT capturing" : ""))
+        }
+        return out
     }
 
     /// Serial numbers some monitors report instead of a real one: two of the same model would share them.
@@ -905,6 +1228,7 @@ final class MouseRouter {
             let r = Unmanaged<MouseRouter>.fromOpaque(ctx!).takeUnretainedValue()
             switch type {
             case .tapDisabledByTimeout, .tapDisabledByUserInput:
+                SplitsLog.warning(.mouse, "macOS paused the pointer tap (\(type == .tapDisabledByTimeout ? "timeout" : "user input")): turned back on")
                 if let t = r.tap { CGEvent.tapEnable(tap: t, enable: true) }
             case .keyDown:
                 // ⌃⌥⌘J: emergency, undo everything
@@ -1159,7 +1483,14 @@ enum WindowMover {
 
     /// Puts windows back into full screen (on the display they are on now).
     static func enterFullScreen(_ list: [AXUIElement]) {
-        for w in list { AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanTrue) }
+        guard !list.isEmpty else { return }
+        var failed: [String] = []
+        for w in list {
+            let r = AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanTrue)
+            if r != .success { failed.append("\(appName(w)) (AXError \(r.rawValue))") }
+        }
+        SplitsLog.info(.window, "Full screen restored for \(list.count - failed.count) of \(list.count) windows")
+        if !failed.isEmpty { SplitsLog.warning(.window, "Could not put windows back into full screen", failed.joined(separator: ", ")) }
     }
 
     // MARK: Flows
@@ -1170,18 +1501,27 @@ enum WindowMover {
     /// their size back.
     static func moveAsync(_ pairs: [(from: CGRect, to: CGRect)], joining: Bool = false) async {
         guard !pairs.isEmpty else { return }
+        let t0 = Date()
         await leaveFullScreen(on: pairs.map(\.from))
-        apply(snapshot(pairs.map(\.from)), to: pairs.map(\.to), joining: joining)
+        let snaps = snapshot(pairs.map(\.from))
+        let r = apply(snaps, to: pairs.map(\.to), joining: joining)
         moveOwn(pairs)
+        SplitsLog.info(.window, "Windows \(joining ? "back to the monitor" : "moved"): \(r.moved) of \(snaps.count)",
+                       "\(r.failed) failed, \(SplitsLog.ms(since: t0)) ms")
     }
+
+    /// Result of a sweep: apps asked over Accessibility, windows moved and failed.
+    struct SweepResult { var apps = 0, moved = 0, failed = 0 }
 
     /// The 1 s sweep while split. Asking every app for its windows over Accessibility is slow and
     /// runs on the main thread, so first a cheap window-server query finds the apps that actually
     /// have a window on the covered monitor; usually none, and the sweep costs almost nothing.
-    static func sweep(_ pairs: [(from: CGRect, to: CGRect)]) {
+    @discardableResult
+    static func sweep(_ pairs: [(from: CGRect, to: CGRect)]) -> SweepResult {
         let pids = pids(on: pairs.map(\.from))
-        guard !pids.isEmpty else { return }
-        move(pairs, only: pids)
+        guard !pids.isEmpty else { return SweepResult() }
+        let r = move(pairs, only: pids)
+        return SweepResult(apps: pids.count, moved: r.moved, failed: r.failed)
     }
 
     /// Apps (other than Splits) with a normal window overlapping `regions`, from the window server
@@ -1214,8 +1554,9 @@ enum WindowMover {
     /// Best effort without waiting (emergency join, the 1 s sweeper): full-screen windows are asked
     /// to leave full screen and are moved by a later pass; the rest move now.
     /// `only`: restrict the Accessibility queries to these apps.
-    static func move(_ pairs: [(from: CGRect, to: CGRect)], joining: Bool = false, only: Set<pid_t>? = nil) {
-        guard !pairs.isEmpty else { return }
+    @discardableResult
+    static func move(_ pairs: [(from: CGRect, to: CGRect)], joining: Bool = false, only: Set<pid_t>? = nil) -> (moved: Int, failed: Int) {
+        guard !pairs.isEmpty else { return (0, 0) }
         let sources = pairs.map(\.from)
         let others = otherDisplays(than: sources)
         let found = windows(only: only)
@@ -1224,11 +1565,13 @@ enum WindowMover {
             let id = key(w)
             if let at = exitRequested[id], Date().timeIntervalSince(at) < 3 { continue }
             AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanFalse)
+            SplitsLog.info(.window, "\(appName(w)): full-screen window on the covered monitor asked to leave full screen")
             exitRequested[id] = Date()
             pendingFill.insert(id)
         }
-        apply(snapshot(sources, from: found.filter { !$0.fullScreen }), to: pairs.map(\.to), joining: joining)
+        let r = apply(snapshot(sources, from: found.filter { !$0.fullScreen }), to: pairs.map(\.to), joining: joining)
         moveOwn(pairs)
+        return r
     }
 
     /// Takes the full-screen windows on `sources` out of full screen and waits (up to ~2.5 s) until
@@ -1237,6 +1580,9 @@ enum WindowMover {
         let others = otherDisplays(than: sources)
         let full = windows().filter { $0.fullScreen && WindowGeometry.choose($0.frame, sources: sources, others: others) != nil }
         guard !full.isEmpty else { return }
+        let t0 = Date()
+        SplitsLog.info(.window, "Taking \(full.count) window\(full.count == 1 ? "" : "s") out of full screen",
+                       full.map { appName($0.window) }.joined(separator: ", "))
         for (w, _, _) in full {
             AXUIElementSetAttributeValue(w, "AXFullScreen" as CFString, kCFBooleanFalse)
             pendingFill.insert(key(w))
@@ -1250,9 +1596,15 @@ enum WindowMover {
             if normal && zip(now, last).allSatisfy({ a, b in
                 guard let a, let b else { return false }
                 return WindowGeometry.close(a, b, tolerance: 1)
-            }) { return }
+            }) {
+                SplitsLog.debug(.window, "Full screen left and settled", "\(SplitsLog.ms(since: t0)) ms")
+                return
+            }
             last = now
         }
+        let stuck = full.filter { (value($0.window, "AXFullScreen") as? Bool) == true }.map { appName($0.window) }
+        SplitsLog.warning(.window, "Full-screen exit didn't settle in \(SplitsLog.ms(since: t0)) ms: moving anyway",
+                          stuck.isEmpty ? "frames still changing" : "still full screen: " + stuck.joined(separator: ", "))
     }
 
     /// Every movable window whose frame mostly lies on one of `sources` (and not on another display).
@@ -1270,8 +1622,10 @@ enum WindowMover {
     }
 
     /// Places snapshotted windows on the matching destination regions.
-    static func apply(_ snaps: [Snapshot], to destinations: [CGRect], joining: Bool = false) {
+    @discardableResult
+    static func apply(_ snaps: [Snapshot], to destinations: [CGRect], joining: Bool = false) -> (moved: Int, failed: Int) {
         let visible = destinations.map(visibleFrame)
+        var moved = 0, failedCount = 0
         for s in snaps where destinations.indices.contains(s.region) {
             let id = key(s.window)
             var t = WindowGeometry.target(for: s.frame, from: s.source, to: destinations[s.region],
@@ -1281,8 +1635,14 @@ enum WindowMover {
             }
             if (failures[id] ?? 0) >= shrinkAfter {   // stubborn window: smaller, then try again
                 t.size = CGSize(width: (t.width * 0.8).rounded(), height: (t.height * 0.8).rounded())
+                if failures[id] == shrinkAfter {
+                    SplitsLog.warning(.window, "\(appName(s.window)): window refused \(shrinkAfter) moves, trying 80% of the size",
+                                      "to \(SplitsLog.r(t))")
+                }
             }
             if place(s.window, from: s.frame, to: t, region: destinations[s.region]) {
+                moved += 1
+                if (failures[id] ?? 0) > 0 { SplitsLog.info(.window, "\(appName(s.window)): window moved after \(failures[id] ?? 0) failed tries") }
                 failures[id] = nil
                 pendingFill.remove(id)
                 exitRequested[id] = nil
@@ -1293,9 +1653,16 @@ enum WindowMover {
                 }
                 if let w = wasFullScreen[id] { placedFullScreen[id] = w }
             } else {
+                failedCount += 1
                 failures[id, default: 0] += 1   // the sweeper retries
+                let n = failures[id] ?? 0
+                if n == 1 || n == 10 || n % 100 == 0 {
+                    SplitsLog.warning(.window, "\(appName(s.window)): window didn't move (try \(n))",
+                                      "from \(SplitsLog.r(s.frame)) to \(SplitsLog.r(t)), now \(frameOf(s.window).map(SplitsLog.r) ?? "unreadable")")
+                }
             }
         }
+        return (moved, failedCount)
     }
 
     /// Splits' own titled windows (settings, permissions) follow the same rules.
@@ -1398,6 +1765,11 @@ enum WindowMover {
     /// found by app and title; an app with a single saved window and a single window matches too.
     static func recover(_ entries: [SplitSession.Entry]) {
         guard !entries.isEmpty else { return }
+        var restored = 0, offScreen = 0, unmatched = 0
+        defer {
+            SplitsLog.info(.session, "Crash recovery: \(restored) of \(entries.count) windows put back",
+                           "\(offScreen) on a display that's gone, \(unmatched) not found")
+        }
         let all = windows().filter { !$0.fullScreen }
         var byPid: [pid_t: [(window: AXUIElement, frame: CGRect, title: String)]] = [:]
         for (w, frame, _) in all {
@@ -1409,18 +1781,25 @@ enum WindowMover {
         for e in entries {
             // Only onto a display that exists now (the monitor may be unplugged)
             let center = CGPoint(x: e.frame.midX, y: e.frame.midY)
-            guard NSScreen.screens.contains(where: { cgRect($0.frame).contains(center) }) else { continue }
+            guard NSScreen.screens.contains(where: { cgRect($0.frame).contains(center) }) else { offScreen += 1; continue }
             let candidates = byPid[e.pid] ?? []
             let match = candidates.first { $0.title == e.title }
                 ?? (candidates.count == 1 && savedPerPid[e.pid]?.count == 1 ? candidates.first : nil)
-            guard let m = match else { continue }
+            guard let m = match else { unmatched += 1; continue }
             let vis = screenVisibleFrame(e.frame)
             let t = WindowGeometry.grow(CGRect(origin: e.frame.origin, size: .zero), to: e.frame.size, within: vis)
-            _ = place(m.window, from: m.frame, to: t, region: vis)
+            if place(m.window, from: m.frame, to: t, region: vis) { restored += 1 }
         }
     }
 
     private static func key(_ w: AXUIElement) -> Int { Int(bitPattern: CFHash(w)) }
+
+    /// The app that owns a window, for the log (app name only: never the window title).
+    static func appName(_ w: AXUIElement) -> String {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(w, &pid) == .success else { return "unknown app" }
+        return NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid \(pid)"
+    }
 
     private static func value(_ e: AXUIElement, _ attr: String) -> CFTypeRef? {
         var v: CFTypeRef?
@@ -1455,11 +1834,13 @@ enum Permissions {
 
     /// Official prompts: they register Splits in the list in System Settings.
     static func requestAccessibility() {
+        SplitsLog.info(.permissions, "Asking for Accessibility", "currently \(accessibility ? "granted" : "missing")")
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
         openSettings("Privacy_Accessibility")
     }
     static func requestScreenRecording() {
+        SplitsLog.info(.permissions, "Asking for Screen Recording", "currently \(screenRecording ? "granted" : "missing")")
         _ = CGRequestScreenCaptureAccess()
         openSettings("Privacy_ScreenCapture")
     }
@@ -1542,6 +1923,8 @@ struct OnboardingView: View {
     }
 
     private func relaunch() {
+        SplitsLog.info(.permissions, "Reopening Splits so macOS applies the permissions",
+                       "accessibility \(Permissions.accessibility), screen recording \(Permissions.screenRecording)")
         let path = Bundle.main.bundlePath
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")

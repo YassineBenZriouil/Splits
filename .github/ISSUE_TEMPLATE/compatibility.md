@@ -25,6 +25,20 @@ Splits uses a private macOS API, so every report helps map where it works.
 **What happened**
 <!-- What you did, what you expected, what you saw. Screenshots or a short recording help. -->
 
+**Log**
+<!-- In Splits: Settings… → Log → Copy log (or Copy problems), then paste below.
+     After an error the menu also offers "Something went wrong — Copy log".
+     It holds no window titles and nothing from your screens. -->
+
+<details>
+<summary>Paste the copied log here</summary>
+
+```
+(paste here)
+```
+
+</details>
+
 **Did ⌃⌥⌘J (emergency join) work?**
 - [ ] Yes
 - [ ] No

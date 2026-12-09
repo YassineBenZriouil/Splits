@@ -99,6 +99,10 @@ Splits lives in the menu bar. Tell it which monitors to split and how, and it do
 - **Open at login** so Splits is in the menu bar before you need it.
 - **Crash recovery.** If Splits quits unexpectedly while split, it puts the windows back on the next launch before splitting again.
 
+### When something goes wrong
+- **A detailed log** of every split, join, display change, capture and window move, with timings, in *Settings → Log*. Errors are marked in red.
+- **One click to copy it.** *Copy log* puts the whole log on the clipboard, *Copy problems* only the warnings and errors, each with a header describing your Mac, displays and layouts. If something fails, the menu offers *Something went wrong — Copy log*.
+
 ### Personality
 - **A living menu bar icon.** It shows how the monitor is split, and a divider draws itself in while Splits works. It stays still when Reduce Motion is on.
 - **A short, dry voice** in the menu, onboarding and settings, in English and Portuguese.
@@ -240,6 +244,7 @@ Everything is in the menu bar icon.
 | Split on plug-in | *Split automatically* (on by default) |
 | Start with your Mac | *Open at login* |
 | **Undo everything, right now** | **⌃⌥⌘J**, even if the pointer is lost |
+| See what happened, copy it for a bug report | *Settings… → Log*, or *Something went wrong — Copy log* after an error |
 
 ### Automatic split
 
@@ -278,11 +283,29 @@ While a monitor is split, macOS shows its screen-recording indicator in the menu
 macOS doesn't draw virtual screens anywhere. To show Splits 1, 2 and the rest on your monitor, Splits records each virtual screen with ScreenCaptureKit and plays it back, live, in a window over the matching part of the real monitor. That recording is the only way to do it, and macOS doesn't let any app hide the indicator.
 
 - **What's captured:** only Splits' own virtual screens. Never your other displays, never audio.
-- **What isn't:** no saved images and no network. Splits has no network code at all. Each frame goes straight to your monitor and is replaced by the next one. The only things Splits saves are its settings and, while split, which windows sit on each part (app, title and position) so it can put them back after a crash. That record is cleared when you join.
+- **What isn't:** no saved images and no network. Splits has no network code at all. Each frame goes straight to your monitor and is replaced by the next one. The only things Splits saves are its settings, its [log](#troubleshooting-and-logs) (no window titles, nothing from your screens) and, while split, which windows sit on each part (app, title and position) so it can put them back after a crash. That record is cleared when you join.
 - **When it shows:** only while a monitor is split. Join, or press ⌃⌥⌘J, and the indicator goes with it.
 - **The occasional prompt:** now and then macOS asks whether Splits may keep recording the screen. Choose **Allow**, or the parts go dark.
 
 The same explanation is in the app, under **Settings → Behaviour**.
+
+<br />
+
+## Troubleshooting and logs
+
+Splits writes down what it does: launches and permissions, monitors appearing and disappearing, sleep, wake and lock, every split and join with its timing, each part's virtual display and capture (down to the first frame), window moves that fail, and every error. Open **Settings → Log** to read it, newest first, or switch to **Problems** to see only warnings and errors.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/log-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/log-light.png" />
+  <img src="docs/media/log-dark.png" alt="The Log pane: Copy log, Copy problems, Show in Finder and Clear buttons, an All / Problems filter, and log lines with times, levels and categories, the newest one an error marked in red" width="100%" />
+</picture>
+
+- **Copy log** copies everything; **Copy problems** copies only the warnings and errors plus the last 40 lines for context. Both start with a header: Splits and macOS versions, the Mac's chip, every display (size, pixels, refresh rate), the current split, each monitor's layout, the permissions and *Split automatically*. Paste it straight into an [compatibility report](https://github.com/YassineBenZriouil/Splits/issues/new?template=compatibility.md).
+- When an error happens, the menu bar menu shows **Something went wrong — Copy log** (copies the problem report) and **Open log…** until you've looked.
+- The log is also on disk at `~/Library/Logs/Splits/splits.log` (*Show in Finder*). It rolls over to `splits.1.log` at 2 MB. Splits also writes to the unified log: in Console.app, filter on the subsystem `com.ybz.splits`, or run `log stream --predicate 'subsystem == "com.ybz.splits"'`.
+- **What's never in it:** window titles and anything from your screens. It holds app names, display models, sizes, IDs and timings.
+- *Clear* empties the log in the app and on disk.
 
 <br />
 
@@ -297,6 +320,8 @@ Splits/
 ├── build.sh                  # build, sign, and (with --install) install to /Applications
 ├── Sources/
 │   ├── Splits.swift          # app, menu, virtual displays, capture, pointer routing, window moves, permissions
+│   ├── Log.swift             # SplitsLog: thread-safe activity log, file, unified log, copied reports
+│   ├── LogView.swift         # the Log pane in settings
 │   ├── Layout.swift          # MonitorLayout (direction, sizes, quality), persistence, ExternalDisplay
 │   ├── Personality.swift     # Voice (all copy, English and Portuguese) and the living menu bar icon
 │   ├── SettingsWindow.swift  # the settings window

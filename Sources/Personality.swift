@@ -159,6 +159,42 @@ enum Voice {
           "O macOS não divide um monitor real, então ele continua em Ajustes do Sistema → Monitores. É a tela onde os monitores são pintados. O Splits mantém as janelas e o cursor fora dele.")
     }
 
+    // MARK: Log
+    static var log: String { L("Log", "Registro") }
+    static var logSubtitle: String {
+        L("What Splits did, and where it tripped. Copy it into a bug report.",
+          "O que o Splits fez e onde tropeçou. Copie para um relato de bug.")
+    }
+    static var logAll: String { L("All", "Tudo") }
+    static var logProblems: String { L("Problems", "Problemas") }
+    static var copyLog: String { L("Copy log", "Copiar registro") }
+    static var copyProblems: String { L("Copy problems", "Copiar problemas") }
+    static var showInFinder: String { L("Show in Finder", "Mostrar no Finder") }
+    static var clearLog: String { L("Clear", "Limpar") }
+    static var copied: String { L("Copied", "Copiado") }
+    static func logCount(_ lines: Int, _ problems: Int) -> String {
+        L("\(lines) lines · \(problems) \(problems == 1 ? "problem" : "problems")",
+          "\(lines) linhas · \(problems) \(problems == 1 ? "problema" : "problemas")")
+    }
+    static var logEmptyTitle: String { L("Nothing to report", "Nada a relatar") }
+    static var logEmptyBody: String {
+        L("Quiet in here. The good kind of quiet.", "Silêncio por aqui. Do tipo bom.")
+    }
+    static var noProblemsTitle: String { L("No problems", "Nenhum problema") }
+    static var noProblemsBody: String {
+        L("Not a single snag. Enjoy it while it lasts.", "Nenhum tropeço. Aproveite enquanto dura.")
+    }
+    static var logPrivacy: String {
+        L("No window titles, nothing from your screens. Just what Splits did and when. Kept in ~/Library/Logs/Splits.",
+          "Nenhum título de janela, nada dos seus monitores. Só o que o Splits fez e quando. Guardado em ~/Library/Logs/Splits.")
+    }
+    /// Menu item shown when errors were logged that the user hasn't seen yet. Copies the problem report.
+    static var somethingWentWrong: String { L("Something went wrong — Copy log", "Algo deu errado — Copiar registro") }
+    static var openLog: String { L("Open log…", "Abrir registro…") }
+    static func captureStopped(_ reason: String) -> String {
+        L("macOS stopped showing a screen: \(reason)", "O macOS parou de mostrar um monitor: \(reason)")
+    }
+
     static var aboutSubtitle: String {
         L("One monitor, several screens. No new hardware.", "Um monitor, vários monitores. Sem hardware novo.")
     }

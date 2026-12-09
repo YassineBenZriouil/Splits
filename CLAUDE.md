@@ -37,7 +37,7 @@ There is no Xcode project and no package manager.
 ## Files
 
 - **`Sources/Splits.swift`**: the engine.
-  - **`SplitsApp`**: the `@main` app. It shows a `MenuBarExtra` whose label is `MenuBarIcon`. The menu has status, error, *Screens to split* toggles, Split/Join, Identify, *Split automatically*, *Open at login*, *Settings…* (⌘,), *Permissions…* and Quit.
+  - **`SplitsApp`**: the `@main` app. It shows a `MenuBarExtra` whose label is `MenuBarIcon`. The menu has status, error, *Something went wrong — Copy log* and *Open log…* (only while `LogStore.unseenErrors > 0`), *Screens to split* toggles, Split/Join, Identify, *Split automatically*, *Open at login*, *Settings…* (⌘,), *Permissions…* and Quit.
   - **`Half`**: one part. It owns a `CGVirtualDisplay` and its modes (refresh rate, and HiDPI at 2x pixels), an overlay `NSWindow` at main-menu level + 1 that ignores the mouse, an `SCStream`, a video layer and a cursor layer.
   - **`Splitter`** (`@MainActor`, `ObservableObject`): state and every split, join and auto-split decision.
     - Main functions: `start`, `add`, `remove`, `replace`, `join`, `stop`, `quit`, `checkDisplays`, `dropDisconnected`, `restoreArrangement`, `identify`, `setLayout`, `setSelected`.
@@ -48,6 +48,13 @@ There is no Xcode project and no package manager.
   - **`WindowMover`**: Accessibility window moves: `moveAsync`, `sweep`, full-screen exit and restore, `recover`.
   - **`Permissions`**: Accessibility and Screen Recording checks and requests.
   - **`Onboarding`**: the permissions window.
+- **`Sources/Log.swift`**: `SplitsLog`, the activity log.
+  - Call `SplitsLog.debug/info/warning/error(category, message, details)` from any thread. Levels: `LogLevel`; categories: `LogCategory` (`app`, `permissions`, `display`, `split`, `join`, `layout`, `capture`, `window`, `mouse`, `session`, `settings`).
+  - `LogCore` (private, `NSLock`) keeps a ring buffer of the last 3000 `LogEntry`s, appends each line to `~/Library/Logs/Splits/splits.log` on a utility queue (rotated to `splits.1.log` at 2 MB) and mirrors it to `os.Logger` (subsystem `com.ybz.splits`, one category per `LogCategory`).
+  - `LogStore` (`@MainActor`, `ObservableObject`) is what SwiftUI watches: `entries` (published at most every 0.2 s) and `unseenErrors` (errors since `SplitsLog.markSeen()`).
+  - `SplitsLog.report(problemsOnly:)` builds the copied text: a header (versions, macOS, chip, every display, then `Splitter.diagnostics()` through `SplitsLog.context`: permissions, auto-split, state, chosen monitors, layouts, parts) and the entries.
+  - `MonitorLayout.logSummary` describes a layout in one line.
+- **`Sources/LogView.swift`**: `LogPane` (Settings → Log): *Copy log*, *Copy problems*, *Show in Finder*, *Clear*, an All / Problems filter, newest entry first. Level tags: errors in `#ff3b30`, warnings in bold grey. Opening the pane or copying marks errors as seen.
 - **`Sources/Layout.swift`**:
   - `MonitorLayout` (Codable): `direction` (`auto`, `sideBySide` or `stacked`), `sizes` (fractions), `hiDPI`, `refreshRate` (`nil` means match the monitor).
   - Helpers: `normalized()`, `normalized(on:)`, `partRects(on:)`, `minFraction(for:sideBySide:parts:)`.
@@ -57,14 +64,14 @@ There is no Xcode project and no package manager.
   - `MenuBarIconState` and `MenuBarIcon` draw a monochrome template monitor glyph with dividers. While busy, a divider draws itself in. `IconTicker` drives that animation and it's static under Reduce Motion.
 - **`Sources/SettingsWindow.swift`**: one settings `NSWindow` (820×600, transparent title bar, frame autosaved as `SplitsSettings`). It also holds `extension Splitter: SplitsBackend`.
 - **`Sources/SettingsViews.swift`**:
-  - `SplitsBackend` protocol and `SettingsRoot`, with a 200pt sidebar for Monitors, Behaviour and About.
+  - `SplitsBackend` protocol and `SettingsRoot`, with a 200pt sidebar for Monitors, Behaviour, About and Log. `SettingsWindow.show(splitter:pane:)` opens it on a pane (the `.splitsShowSettingsPane` notification switches an open window). The Log pane scrolls its own list; the others scroll as a whole.
   - `MonitorPreview` draws a scale preview with draggable dividers. They snap to ½, ⅓ and ¼, and the layout is saved only when the drag ends because saving re-splits live.
 - **`Sources/YBZTheme.swift`**: YBZ Design System tokens turned into SwiftUI.
   - `YBZPalette` light and dark, plus the `ybz` environment value.
   - Type, radius and spacing: `YBZType`, `YBZRadius`, `YBZSpace`.
   - Controls: `YBZCard`, `SettingsRow`, `YBZSegmented`, `YBZOnOff`, `YBZPrimaryStyle`, `YBZGhostStyle`, `YBZBadge`, `YBZErrorNote`, `MicroLabel`.
 - **`Sources/VirtualDisplay.h`**: private CoreGraphics interfaces (`CGVirtualDisplay`, `CGVirtualDisplayDescriptor`, `CGVirtualDisplayMode`, `CGVirtualDisplaySettings`).
-- **`.github/ISSUE_TEMPLATE/compatibility.md`**: a "works or doesn't work on my Mac" report asking for macOS, chip, monitor, layout and what happened.
+- **`.github/ISSUE_TEMPLATE/compatibility.md`**: a "works or doesn't work on my Mac" report asking for macOS, chip, monitor, layout, what happened, and the copied log (in a collapsed "Paste the copied log here" block).
 
 ## Behaviour and invariants
 
@@ -115,6 +122,15 @@ Frames are shown straight from each part's capture queue (`.userInteractive`) in
 ### Arrangement
 `restoreArrangement` puts the physical displays back where they were and parks the virtual displays to the right, as a translated copy of the physical layout. The real monitor always stays listed in Display Settings: it's the screen that shows the parts.
 
+## Logging
+
+- Log every decision and failure the user might ask about: what happened, on which display or part, and timings in ms (`SplitsLog.ms(since:)`). Errors that reach the user (`Splitter.error`, `run` failures) are logged at `.error` with domain and code.
+- **Privacy: never log window titles, window contents, or anything captured from a screen.** App names (`WindowMover.appName`), display models and keys, sizes, IDs and timings only. The log is pasted into public issues.
+- No logging per frame or per mouse event. The capture path logs only the first frame of each part (time to first frame) and a frame count on teardown. Repeating failures are throttled (window move failures log on try 1 and every 10th).
+- `Half` is the stream's `SCStreamDelegate`: `didStopWithError` is logged as an error and surfaced in `Splitter.error` via `onStreamError`.
+- Behaviour must not change because of logging: log around the existing calls, never instead of them.
+- Copy for the Log pane and menu items lives in `Voice`.
+
 ## Persistence (UserDefaults, domain `com.ybz.splits`)
 
 | Key | Contents |
@@ -126,7 +142,7 @@ Frames are shown straight from each part's capture queue (`.userInteractive`) in
 | `splitSession.windows` | `Data`: JSON `[SplitSession.Entry]`. |
 | `NSWindow Frame SplitsSettings` | Settings window frame (AppKit). |
 
-*Open at login* uses `SMAppService.mainApp` and isn't stored in UserDefaults.
+*Open at login* uses `SMAppService.mainApp` and isn't stored in UserDefaults. The log lives outside UserDefaults, in `~/Library/Logs/Splits/` (`splits.log`, `splits.1.log`).
 
 ## UI rules
 

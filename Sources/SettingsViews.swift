@@ -22,13 +22,14 @@ protocol SplitsBackend: ObservableObject {
 }
 
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case monitors, behaviour, about
+    case monitors, behaviour, about, log
     var id: String { rawValue }
     var title: String {
         switch self {
         case .monitors: return Voice.monitors
         case .behaviour: return Voice.behaviour
         case .about: return Voice.about
+        case .log: return Voice.log
         }
     }
     var icon: String {
@@ -36,6 +37,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .monitors: return "display.2"
         case .behaviour: return "slider.horizontal.3"
         case .about: return "info.circle"
+        case .log: return "list.bullet.rectangle"
         }
     }
 }
@@ -48,6 +50,8 @@ struct SettingsRoot<B: SplitsBackend>: View {
     @State var pane: SettingsPane = .monitors
     /// Off in offscreen renders (ImageRenderer does not draw scroll views).
     var scrolls = true
+    /// The log shown in the Log pane (a fixed one in offscreen renders).
+    var logStore: LogStore = .shared
 
     var body: some View {
         let c = YBZPalette.of(scheme)
@@ -55,13 +59,17 @@ struct SettingsRoot<B: SplitsBackend>: View {
             Sidebar(pane: $pane)
             Rectangle().fill(c.borderDefault).frame(width: 1)
             Group {
-                if scrolls { ScrollView { content } } else { content }
+                // The log scrolls its own list, so its buttons stay in view.
+                if scrolls && pane != .log { ScrollView { content } } else { content }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(c.bgPage)
         }
         .environment(\.ybz, c)
         .background(c.bgPage)
+        .onReceive(NotificationCenter.default.publisher(for: .splitsShowSettingsPane)) { n in
+            if let raw = n.object as? String, let p = SettingsPane(rawValue: raw) { pane = p }
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -70,12 +78,13 @@ struct SettingsRoot<B: SplitsBackend>: View {
             case .monitors: MonitorsPane(backend: backend)
             case .behaviour: BehaviourPane(backend: backend)
             case .about: AboutPane()
+            case .log: LogPane(store: logStore, scrolls: scrolls)
             }
         }
         .padding(.horizontal, YBZSpace.s10)
         .padding(.top, YBZSpace.s12)
         .padding(.bottom, YBZSpace.s10)
-        .frame(maxWidth: 640, alignment: .leading)
+        .frame(maxWidth: pane == .log ? 760 : 640, maxHeight: pane == .log ? .infinity : nil, alignment: .topLeading)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -135,7 +144,7 @@ private struct SidebarItem: View {
     }
 }
 
-private struct PaneHeader: View {
+struct PaneHeader: View {
     @Environment(\.ybz) private var c
     let title: String
     let subtitle: String
@@ -541,7 +550,7 @@ private struct AboutPane: View {
 }
 
 /// Card heading: title role, sentence case (row labels below carry the uppercase micro style).
-private struct CardTitle: View {
+struct CardTitle: View {
     @Environment(\.ybz) private var c
     let text: String
     init(_ text: String) { self.text = text }
