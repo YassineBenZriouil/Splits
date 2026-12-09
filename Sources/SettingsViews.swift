@@ -26,9 +26,9 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .monitors: return L("Monitors", "Monitores")
-        case .behaviour: return L("Behaviour", "Comportamento")
-        case .about: return L("About", "Sobre")
+        case .monitors: return Voice.monitors
+        case .behaviour: return Voice.behaviour
+        case .about: return Voice.about
         }
     }
     var icon: String {
@@ -157,17 +157,15 @@ private struct MonitorsPane<B: SplitsBackend>: View {
     @State private var selectedKey: String?
 
     var body: some View {
-        PaneHeader(title: L("Monitors", "Monitores"),
-                   subtitle: L("Choose how each external monitor is split. Changes apply right away.",
-                               "Escolha como cada monitor externo é dividido. As mudanças valem na hora."))
+        PaneHeader(title: Voice.monitors,
+                   subtitle: Voice.monitorsSubtitle)
         if backend.externals.isEmpty {
             YBZCard {
                 VStack(alignment: .leading, spacing: YBZSpace.s2) {
                     Image(systemName: "display").font(.system(size: 18)).symbolRenderingMode(.monochrome).foregroundStyle(c.textGhost)
                         .padding(.bottom, YBZSpace.s1)
-                    Text(L("No external monitor", "Nenhum monitor externo")).font(YBZType.title).foregroundStyle(c.textPrimary)
-                    Text(L("Connect a monitor. Splits lists it here and splits it if you choose.",
-                           "Conecte um monitor. O Splits mostra ele aqui e divide se você escolher."))
+                    Text(Voice.emptyTitle).font(YBZType.title).foregroundStyle(c.textPrimary)
+                    Text(Voice.emptyBody)
                         .font(YBZType.body).foregroundStyle(c.textMuted)
                 }
             }
@@ -194,7 +192,7 @@ private struct MonitorPicker: View {
                 Button { pick(d.key) } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(d.name).font(YBZType.tab).foregroundStyle(d.key == selected ? c.textPrimary : c.textMuted)
-                        Text(d.isSplit ? L("Split", "Dividido") : L("Joined", "Junto"))
+                        Text(d.isSplit ? Voice.splitBadge : Voice.joinedBadge)
                             .font(YBZType.caption).foregroundStyle(c.textMuted)
                     }
                     .padding(.horizontal, YBZSpace.s3)
@@ -231,11 +229,11 @@ private struct MonitorDetail<B: SplitsBackend>: View {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: YBZSpace.s1) {
                         Text(display.name).font(YBZType.title).tracking(-0.16).foregroundStyle(c.textPrimary)
-                        Text(verbatim: "\(Int(display.pixelSize.width)) × \(Int(display.pixelSize.height)) · \(display.isPortrait ? L("Portrait", "Vertical") : L("Landscape", "Horizontal")) · \(Int(display.refreshRate.rounded())) Hz")
+                        Text(verbatim: "\(Int(display.pixelSize.width)) × \(Int(display.pixelSize.height)) · \(display.isPortrait ? Voice.portraitTitle : Voice.landscapeTitle) · \(Int(display.refreshRate.rounded())) Hz")
                             .font(YBZType.caption).monospacedDigit().foregroundStyle(c.textMuted)
                     }
                     Spacer()
-                    YBZBadge(text: display.isSplit ? L("Split", "Dividido") : L("Joined", "Junto"), strong: display.isSplit)
+                    YBZBadge(text: display.isSplit ? Voice.splitBadge : Voice.joinedBadge, strong: display.isSplit)
                 }
                 .padding(.bottom, YBZSpace.s5)
 
@@ -245,7 +243,7 @@ private struct MonitorDetail<B: SplitsBackend>: View {
                     .frame(height: 300)
                     .frame(maxWidth: .infinity)
 
-                Text(L("Drag a divider to resize the screens.", "Arraste um divisor para redimensionar os monitores."))
+                Text(Voice.dragHint)
                     .font(YBZType.caption).foregroundStyle(c.textMuted)
                     .frame(maxWidth: .infinity)
                     .padding(.top, YBZSpace.s3)
@@ -253,31 +251,30 @@ private struct MonitorDetail<B: SplitsBackend>: View {
 
             // Layout
             YBZCard(padding: YBZSpace.s5) {
-                CardTitle(L("Layout", "Layout")).padding(.bottom, YBZSpace.s1)
-                SettingsRow(label: L("Direction", "Direção")) {
-                    YBZSegmented(options: [(MonitorLayout.Direction.auto, L("Auto", "Auto")),
-                                           (.sideBySide, L("Side by side", "Lado a lado")),
-                                           (.stacked, L("Stacked", "Empilhado"))],
+                CardTitle(Voice.layout).padding(.bottom, YBZSpace.s1)
+                SettingsRow(label: Voice.direction) {
+                    YBZSegmented(options: [(MonitorLayout.Direction.auto, Voice.auto),
+                                           (.sideBySide, Voice.sideBySide),
+                                           (.stacked, Voice.stacked)],
                                  selection: Binding(get: { saved.direction },
                                                     set: { var l = saved; l.direction = $0; save(l) }))
                 }
-                SettingsRow(label: L("Screens", "Monitores")) {
+                SettingsRow(label: Voice.screens) {
                     YBZSegmented(options: (MonitorLayout.minParts...MonitorLayout.maxParts).map { ($0, "\($0)") },
                                  selection: Binding(get: { saved.parts },
                                                     set: { var l = saved; l.sizes = MonitorLayout.equalSizes($0); save(l) }),
                                  minWidth: 44)
                 }
-                SettingsRow(label: L("Sizes", "Tamanhos"),
+                SettingsRow(label: Voice.sizes,
                             help: sizesText(saved)) {
-                    Button(L("Reset to equal", "Igualar")) {
+                    Button(Voice.resetToEqual) {
                         var l = saved; l.sizes = MonitorLayout.equalSizes(l.parts); save(l)
                     }
                     .buttonStyle(YBZGhostStyle())
                     .disabled(isEqual(saved))
                 }
-                SettingsRow(label: L("Split automatically", "Dividir automaticamente"),
-                            help: L("Split this monitor when it is connected and when Splits opens.",
-                                    "Dividir este monitor ao conectar e ao abrir o Splits."),
+                SettingsRow(label: Voice.splitAutomatically,
+                            help: Voice.autoSplitHelp,
                             last: true) {
                     YBZOnOff(isOn: Binding(get: { backend.isSelected(key: display.key) },
                                            set: { backend.setSelected(key: display.key, $0) }))
@@ -286,13 +283,12 @@ private struct MonitorDetail<B: SplitsBackend>: View {
 
             // Quality
             YBZCard(padding: YBZSpace.s5) {
-                CardTitle(L("Quality", "Qualidade")).padding(.bottom, YBZSpace.s1)
-                SettingsRow(label: L("Sharp text", "Texto nítido"),
-                            help: L("Renders each screen at 2x. Sharper, same space, more GPU work.",
-                                    "Renderiza cada tela em 2x. Mais nítido, mesmo espaço, mais uso de GPU.")) {
+                CardTitle(Voice.quality).padding(.bottom, YBZSpace.s1)
+                SettingsRow(label: Voice.sharpText,
+                            help: Voice.sharpTextHelp) {
                     YBZOnOff(isOn: Binding(get: { saved.hiDPI }, set: { var l = saved; l.hiDPI = $0; save(l) }))
                 }
-                SettingsRow(label: L("Refresh rate", "Taxa de atualização"), last: true) {
+                SettingsRow(label: Voice.refreshRate, last: true) {
                     YBZSegmented(options: refreshOptions,
                                  selection: Binding(get: { saved.refreshRate.map { Int($0.rounded()) } ?? 0 },
                                                     set: { var l = saved; l.refreshRate = $0 == 0 ? nil : Double($0); save(l) }))
@@ -301,10 +297,10 @@ private struct MonitorDetail<B: SplitsBackend>: View {
 
             // Actions
             HStack(spacing: YBZSpace.s3) {
-                Button(backend.active ? L("Join screens", "Juntar monitores") : L("Split now", "Dividir agora")) { backend.toggle() }
+                Button(backend.active ? Voice.join : Voice.splitNow) { backend.toggle() }
                     .buttonStyle(YBZPrimaryStyle())
                     .disabled(backend.busy || (!backend.active && !backend.externals.contains { backend.isSelected(key: $0.key) }))
-                Button(L("Identify", "Identificar")) { backend.identify() }
+                Button(Voice.identify) { backend.identify() }
                     .buttonStyle(YBZGhostStyle())
                     .disabled(!backend.active || backend.busy)
                 Text(backend.status).font(YBZType.caption).monospacedDigit().foregroundStyle(c.textMuted)
@@ -313,8 +309,7 @@ private struct MonitorDetail<B: SplitsBackend>: View {
             }
             .padding(.top, YBZSpace.s2)
             if !backend.active && !backend.externals.contains(where: { backend.isSelected(key: $0.key) }) {
-                Text(L("Turn on Split automatically for a monitor to split it.",
-                       "Ative Dividir automaticamente em um monitor para dividi-lo."))
+                Text(Voice.nothingSelected)
                     .font(YBZType.caption).foregroundStyle(c.textMuted)
             }
             if let e = backend.error { YBZErrorNote(text: e) }
@@ -323,7 +318,7 @@ private struct MonitorDetail<B: SplitsBackend>: View {
 
     private var refreshOptions: [(value: Int, label: String)] {
         let native = Int(display.refreshRate.rounded())
-        var o: [(Int, String)] = [(0, L("Monitor (\(native) Hz)", "Monitor (\(native) Hz)"))]
+        var o: [(Int, String)] = [(0, Voice.monitorRate(native))]
         for hz in [60, 30] where hz < native { o.append((hz, "\(hz) Hz")) }
         return o
     }
@@ -444,7 +439,7 @@ struct MonitorPreview: View {
                     dragging = false
                     moved(side ? v.location.x / fit.width : v.location.y / fit.height, true)
                 })
-            .accessibilityLabel(L("Divider", "Divisor"))
+            .accessibilityLabel(Voice.divider)
         }
     }
 }
@@ -474,36 +469,32 @@ private struct BehaviourPane<B: SplitsBackend>: View {
     @Environment(\.ybz) private var c
 
     var body: some View {
-        PaneHeader(title: L("Behaviour", "Comportamento"),
-                   subtitle: L("What Splits does on its own.", "O que o Splits faz sozinho."))
+        PaneHeader(title: Voice.behaviour,
+                   subtitle: Voice.behaviourSubtitle)
         VStack(alignment: .leading, spacing: YBZSpace.s4) {
             YBZCard(padding: YBZSpace.s5) {
-                SettingsRow(label: L("Split on connect", "Dividir ao conectar"),
-                            help: L("Split the chosen monitors when they are plugged in and when Splits opens.",
-                                    "Divide os monitores escolhidos ao conectar e ao abrir o Splits.")) {
+                SettingsRow(label: Voice.splitOnConnect,
+                            help: Voice.splitOnConnectHelp) {
                     YBZOnOff(isOn: Binding(get: { backend.autoSplit }, set: { backend.autoSplit = $0 }))
                 }
-                SettingsRow(label: L("Open at login", "Abrir ao iniciar sessão"),
-                            help: L("Start Splits in the menu bar when you log in.",
-                                    "Inicia o Splits na barra de menus ao entrar."),
+                SettingsRow(label: Voice.openAtLogin,
+                            help: Voice.openAtLoginHelp,
                             last: true) {
                     YBZOnOff(isOn: Binding(get: { backend.openAtLogin }, set: { backend.setOpenAtLogin($0) }))
                 }
             }
             if let e = backend.error { YBZErrorNote(text: e) }
             YBZCard(padding: YBZSpace.s5) {
-                CardTitle(L("Emergency join", "Junção de emergência")).padding(.bottom, YBZSpace.s2)
+                CardTitle(Voice.emergencyJoin).padding(.bottom, YBZSpace.s2)
                 HStack(spacing: YBZSpace.s3) {
                     Text("⌃⌥⌘J").font(YBZType.title).monospacedDigit().foregroundStyle(c.textPrimary)
-                    Text(L("Joins every monitor at once, even if the pointer gets lost.",
-                           "Junta todos os monitores de uma vez, mesmo se o cursor se perder."))
+                    Text(Voice.emergencyJoinHelp)
                         .font(YBZType.body).foregroundStyle(c.textMuted)
                 }
             }
             YBZCard(padding: YBZSpace.s5) {
-                CardTitle(L("Display Settings", "Ajustes de Tela")).padding(.bottom, YBZSpace.s2)
-                Text(L("macOS cannot split a real monitor, so the real one stays listed in System Settings → Displays: it shows the split screens as video. Splits moves every window off it and keeps the pointer out.",
-                       "O macOS não divide um monitor real, então ele continua em Ajustes do Sistema → Monitores: é ele que mostra os monitores divididos como vídeo. O Splits tira todas as janelas dele e mantém o cursor fora."))
+                CardTitle(Voice.displaySettings).padding(.bottom, YBZSpace.s2)
+                Text(Voice.displaySettingsNote)
                     .font(YBZType.body).foregroundStyle(c.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -521,13 +512,12 @@ private struct AboutPane: View {
 
     var body: some View {
         PaneHeader(title: "Splits",
-                   subtitle: L("Split an external monitor into independent screens.",
-                               "Divide um monitor externo em monitores independentes."))
+                   subtitle: Voice.aboutSubtitle)
         YBZCard(padding: YBZSpace.s5) {
-            SettingsRow(label: L("Version", "Versão")) {
+            SettingsRow(label: Voice.version) {
                 Text(version).font(YBZType.value).monospacedDigit().foregroundStyle(c.textPrimary)
             }
-            SettingsRow(label: L("Made by", "Feito por"), last: true) {
+            SettingsRow(label: Voice.madeBy, last: true) {
                 Button { NSWorkspace.shared.open(URL(string: "https://ybz.vercel.app")!) } label: {
                     Text(verbatim: "ybz.vercel.app").font(YBZType.value).underline().foregroundStyle(c.textPrimary)
                 }

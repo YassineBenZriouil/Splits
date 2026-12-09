@@ -200,7 +200,7 @@ private struct SegmentOption: View {
 struct YBZOnOff: View {
     @Binding var isOn: Bool
     var body: some View {
-        YBZSegmented(options: [(true, L("On", "Sim")), (false, L("Off", "Não"))], selection: $isOn)
+        YBZSegmented(options: [(true, Voice.on), (false, Voice.off)], selection: $isOn)
     }
 }
 

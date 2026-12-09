@@ -12,7 +12,7 @@ enum SettingsWindow {
             let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 820, height: 600),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
-            w.title = L("Splits Settings", "Ajustes do Splits")
+            w.title = Voice.settingsTitle
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.isMovableByWindowBackground = true
